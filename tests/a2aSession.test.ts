@@ -56,3 +56,30 @@ describe('resumeA2ASession', () => {
       .toBeUndefined()
   })
 })
+
+describe('ACP sessions', () => {
+  const claude = { id: 'agent-claude', provider: 'acp' as const, acpCommand: 'hg-server acp', acpMode: 'hosted:claude' }
+  const ref = { contextId: 'acp_1', url: 'hg-server acp', agentId: 'hosted:claude' }
+
+  it('pins the session to the command and mode', () => {
+    expect(a2aSessionRef(claude, 'acp_1')).toEqual(ref)
+    expect(a2aSessionRef({ ...claude, acpMode: '' }, 'acp_1')).toEqual({ contextId: 'acp_1', url: 'hg-server acp' })
+  })
+
+  it('resumes until the mode changes', () => {
+    const history = [{ senderAgentId: 'agent-claude', a2aSession: ref }, {}]
+    expect(resumeA2ASession(claude, history, 2)).toEqual({ contextId: 'acp_1', newMessageCount: 1 })
+    expect(resumeA2ASession({ ...claude, acpMode: 'hosted:codex' }, history, 2)).toBeUndefined()
+  })
+
+  it('pins the session to the working folder', () => {
+    const inRepo = { ...claude, acpCwd: ' ~/repo/ ' }
+    const repoRef = a2aSessionRef(inRepo, 'acp_1')!
+    expect(repoRef).toEqual({ ...ref, cwd: '~/repo' })
+    const history = [{ senderAgentId: 'agent-claude', a2aSession: repoRef }, {}]
+    expect(resumeA2ASession({ ...claude, acpCwd: '~/repo' }, history, 2)?.contextId).toBe('acp_1')
+    expect(resumeA2ASession({ ...claude, acpCwd: '~/other' }, history, 2)).toBeUndefined()
+    expect(resumeA2ASession(claude, history, 2)).toBeUndefined()
+    expect(resumeA2ASession(inRepo, [{ senderAgentId: 'agent-claude', a2aSession: ref }, {}], 2)).toBeUndefined()
+  })
+})

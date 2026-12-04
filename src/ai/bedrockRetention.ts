@@ -21,7 +21,7 @@ export function effectiveAgentModel(
   primaryModel: string,
 ): { provider: 'ollama' | 'bedrock' | 'azure'; model: string } {
   return {
-    provider: !agent.provider || agent.provider === 'slack' || agent.provider === 'a2a' ? primaryProvider : agent.provider,
+    provider: !agent.provider || agent.provider === 'slack' || agent.provider === 'a2a' || agent.provider === 'acp' ? primaryProvider : agent.provider,
     model: (agent.model || primaryModel).trim(),
   }
 }

@@ -61,7 +61,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   aiCheckConnection: () => ipcRenderer.invoke('ai-check-connection'),
   aiOllamaListModels: (baseUrl?: string) => ipcRenderer.invoke('ai-ollama-list-models', baseUrl),
   aiTestConnection: (payload: {
-    provider: 'ollama' | 'bedrock' | 'azure' | 'slack' | 'a2a'
+    provider: 'ollama' | 'bedrock' | 'azure' | 'slack' | 'a2a' | 'acp'
     model?: string
     ollamaBaseUrl?: string
     bedrockRegion?: string
@@ -76,7 +76,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     a2aUrl?: string
     a2aToken?: string
     a2aAgentId?: string
+    acpCommand?: string
+    acpCwd?: string
+    acpMode?: string
   }) => ipcRenderer.invoke('ai-test-connection', payload),
+  aiAcpCommands: (payload: { acpCommand?: string; acpCwd?: string; acpMode?: string; sessionId?: string }) =>
+    ipcRenderer.invoke('ai-acp-commands', payload),
   aiGenerateInsights: (payload: { documents: unknown[]; portfolioContext?: unknown }) =>
     ipcRenderer.invoke('ai-generate-insights', payload),
   aiChatStream: (payload: { messages: unknown[]; context: unknown }) =>

@@ -1,5 +1,6 @@
-import { type DragEvent, type KeyboardEvent, type RefObject } from 'react'
-import { ArrowUp, FileText, Paperclip, Square, Users, X, BrainCircuit } from 'lucide-react'
+import { useEffect, type DragEvent, type KeyboardEvent, type RefObject } from 'react'
+import { ArrowUp, FileText, Paperclip, Square, Users, X, BrainCircuit, SquareSlash } from 'lucide-react'
+import type { AcpCommand } from '../../../ai/acpConfig'
 import UserAvatar, { getInitials } from '../../../components/UserAvatar'
 import { renderTextWithMentions } from '../../../components/ai/ChatMessageContent'
 import type { Agent } from '../../../types/Agent'
@@ -30,6 +31,14 @@ interface ChatComposerProps {
   activeMentionIndex: number
   onMentionHover: (index: number) => void
   onMentionSelect: (name: string) => void
+  /** A slash command being typed, for an ACP expert. */
+  commandDraft: { query: string } | null
+  commandSuggestions: AcpCommand[]
+  /** The expert offers slash commands at all. */
+  commandsAvailable: boolean
+  activeCommandIndex: number
+  onCommandHover: (index: number) => void
+  onCommandSelect: (name: string) => void
   composerRef: RefObject<HTMLTextAreaElement | null>
   composerHighlightRef: RefObject<HTMLDivElement | null>
   fileInputRef: RefObject<HTMLInputElement | null>
@@ -65,6 +74,12 @@ export default function ChatComposer({
   activeMentionIndex,
   onMentionHover,
   onMentionSelect,
+  commandDraft,
+  commandSuggestions,
+  commandsAvailable,
+  activeCommandIndex,
+  onCommandHover,
+  onCommandSelect,
   composerRef,
   composerHighlightRef,
   fileInputRef,
@@ -95,9 +110,49 @@ export default function ChatComposer({
     firstNameCounts.set(firstName, (firstNameCounts.get(firstName) ?? 0) + 1)
   })
 
+  const showCommands = !!commandDraft && commandSuggestions.length > 0
+  useEffect(() => {
+    if (!showCommands) return
+    document.getElementById(`chat-command-option-${activeCommandIndex}`)?.scrollIntoView({ block: 'nearest' })
+  }, [showCommands, activeCommandIndex])
+
   return (
     <footer className="chats-screen__composer-shell">
-      {mentionDraft && mentionSuggestions.length > 0 && (
+      {showCommands && (
+        <div
+          className="chats-screen__mention-popover chats-screen__mention-popover--commands"
+          role="listbox"
+          id="chat-command-suggestions"
+          aria-label="Slash commands"
+        >
+          <div className="chats-screen__mention-popover-header">
+            <span>Commands</span>
+            <small>↑↓ navigate · Tab complete · Enter send</small>
+          </div>
+          {commandSuggestions.map((command, index) => (
+            <button
+              key={command.name}
+              id={`chat-command-option-${index}`}
+              type="button"
+              role="option"
+              aria-selected={index === activeCommandIndex}
+              className={index === activeCommandIndex ? 'chats-screen__mention-option--active' : ''}
+              onMouseEnter={() => onCommandHover(index)}
+              onMouseDown={(event) => {
+                event.preventDefault()
+                onCommandSelect(command.name)
+              }}
+            >
+              <span className="chats-screen__mention-everyone"><SquareSlash size={15} /></span>
+              <span className="chats-screen__mention-option-copy">
+                <strong>/{command.name}{command.hint ? <small> {command.hint}</small> : null}</strong>
+                {command.description && <small>{command.description}</small>}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+      {!showCommands && mentionDraft && mentionSuggestions.length > 0 && (
         <div
           className="chats-screen__mention-popover"
           role="listbox"
@@ -275,14 +330,18 @@ export default function ChatComposer({
                 ? 'Reactivate or add an expert to continue…'
                 : participants.length > 1
                 ? 'Message everyone, or @ an advisor directly…'
+                : commandsAvailable
+                ? `Message ${conversationTitle}, or / for commands…`
                 : `Message ${conversationTitle}…`}
               rows={1}
               disabled={loading || participants.length === 0}
               aria-label={`Message ${conversationTitle}`}
               aria-autocomplete="list"
-              aria-expanded={!!mentionDraft && mentionSuggestions.length > 0}
-              aria-controls={mentionDraft ? 'chat-mention-suggestions' : undefined}
-              aria-activedescendant={mentionDraft && mentionSuggestions[activeMentionIndex]
+              aria-expanded={showCommands || (!!mentionDraft && mentionSuggestions.length > 0)}
+              aria-controls={showCommands ? 'chat-command-suggestions' : mentionDraft ? 'chat-mention-suggestions' : undefined}
+              aria-activedescendant={showCommands
+                ? `chat-command-option-${activeCommandIndex}`
+                : mentionDraft && mentionSuggestions[activeMentionIndex]
                 ? `chat-mention-option-${mentionSuggestions[activeMentionIndex].id}`
                 : undefined}
               onKeyDown={onKeyDown}

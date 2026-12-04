@@ -13,7 +13,7 @@ export interface Agent {
   /** Data URL for the agent's avatar image, if any */
   image?: string
   /** Optional AI provider override; falls back to the global AI config when unset */
-  provider?: 'ollama' | 'bedrock' | 'azure' | 'slack' | 'a2a'
+  provider?: 'ollama' | 'bedrock' | 'azure' | 'slack' | 'a2a' | 'acp'
   /** Optional model override; falls back to the global AI configuration. Slack experts store a display label. */
   model?: string
   /** Optional per-agent connection overrides. Unset values inherit the global AI configuration. */
@@ -35,6 +35,14 @@ export interface Agent {
   a2aToken?: string
   /** Agent selected on a multi-agent A2A gateway, sent as message metadata (e.g. `profile:atlas`). */
   a2aAgentId?: string
+  /** ACP agent: the command FinoCurve starts, e.g. `hg-server acp` (Hermes Glass) or `npx -y @zed-industries/claude-code-acp`. */
+  acpCommand?: string
+  /** ACP agent: its working folder. Empty means the home folder. */
+  acpCwd?: string
+  /** ACP agent: session mode to select. Hermes Glass lists its agents as modes (e.g. `hosted:claude`). */
+  acpMode?: string
+  /** ACP agent: how its tool permission requests are answered. Defaults to ask (in the agent's own app). */
+  acpPermissions?: 'ask' | 'allow' | 'deny'
   /** Which tools this expert may discover and invoke. Older profiles default to all. */
   toolAccess?: 'all' | 'selected' | 'none'
   /** Tool allowlist used when toolAccess is selected. */
@@ -74,6 +82,10 @@ export type AgentInput = Pick<Agent, 'name' | 'systemPrompt'> &
     | 'a2aUrl'
     | 'a2aToken'
     | 'a2aAgentId'
+    | 'acpCommand'
+    | 'acpCwd'
+    | 'acpMode'
+    | 'acpPermissions'
     | 'toolAccess'
     | 'enabledToolNames'
     | 'toolLimits'
@@ -124,12 +136,17 @@ export function isA2AAgent(agent: Pick<Agent, 'provider'>): boolean {
   return agent.provider === 'a2a'
 }
 
+export function isAcpAgent(agent: Pick<Agent, 'provider'>): boolean {
+  return agent.provider === 'acp'
+}
+
 /**
- * Experts that wrap an agent running elsewhere (a Slack bot or an A2A agent). The remote
- * agent keeps its own model, tools, and instructions; FinoCurve only relays the conversation.
+ * Experts that wrap an agent running elsewhere (a Slack bot, an A2A agent, or an ACP agent
+ * FinoCurve starts locally). The wrapped agent keeps its own model, tools, and instructions;
+ * FinoCurve only relays the conversation.
  */
 export function isRemoteAgent(agent: Pick<Agent, 'provider'>): boolean {
-  return isSlackAgent(agent) || isA2AAgent(agent)
+  return isSlackAgent(agent) || isA2AAgent(agent) || isAcpAgent(agent)
 }
 
 export function getAgentToolCount(agent: Agent, availableToolCount: number): number {
