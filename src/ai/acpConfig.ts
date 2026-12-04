@@ -59,8 +59,12 @@ export function parseAcpAgentConfig(persona: {
  * A command line split into words: whitespace separates them, single and
  * double quotes group them, a backslash escapes the next character. No shell
  * is involved, so nothing else is special.
+ *
+ * With `windows`, backslashes are path separators: one escapes only a double
+ * quote, so `"C:\Program Files\agent.exe"` stays intact.
  */
-export function splitCommand(line: string): string[] {
+export function splitCommand(line: string, { windows = false }: { windows?: boolean } = {}): string[] {
+  const escapes = (next: string | undefined) => next !== undefined && (!windows || next === '"')
   const words: string[] = []
   let word = ''
   let inWord = false
@@ -69,12 +73,12 @@ export function splitCommand(line: string): string[] {
     const c = line[i]!
     if (quote) {
       if (c === quote) quote = null
-      else if (c === '\\' && quote === '"' && i + 1 < line.length) word += line[++i]
+      else if (c === '\\' && quote === '"' && escapes(line[i + 1])) word += line[++i]
       else word += c
     } else if (c === '"' || c === "'") {
       quote = c
       inWord = true
-    } else if (c === '\\' && i + 1 < line.length) {
+    } else if (c === '\\' && escapes(line[i + 1])) {
       word += line[++i]
       inWord = true
     } else if (/\s/.test(c)) {

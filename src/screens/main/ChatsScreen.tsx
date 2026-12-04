@@ -312,24 +312,28 @@ export default function ChatsScreen() {
     ? selectedParticipants[0]!
     : null
   const commandSuggestions = commandDraft && acpExpert ? matchCommands(acpCommands, commandDraft.query) : []
+  /** The ACP session this conversation continues: its commands follow modes switched inside it. */
+  const acpSessionId = acpExpert && selected
+    ? resumeA2ASession(acpExpert, selected.messages, selected.messages.length)?.contextId
+    : undefined
 
-  // The agent's commands, fetched again after each reply (an agent may only
-  // report its own once it has run).
+  // The agent's commands, fetched for each conversation and again after each
+  // reply (an agent may only report its own once it has run).
+  // Another conversation's list never shows while this one's is fetched.
+  useEffect(() => setAcpCommands([]), [selected?.id, acpExpert?.id])
   useEffect(() => {
-    if (!acpExpert || loading || !window.electronAPI?.aiAcpCommands) {
-      if (!acpExpert) setAcpCommands([])
-      return
-    }
+    if (!acpExpert || loading || !window.electronAPI?.aiAcpCommands) return
     let current = true
     window.electronAPI.aiAcpCommands({
       acpCommand: acpExpert.acpCommand,
       acpCwd: acpExpert.acpCwd,
       acpMode: acpExpert.acpMode,
+      ...(acpSessionId ? { sessionId: acpSessionId } : {}),
     }).then((result) => {
       if (current) setAcpCommands(result.commands ?? [])
     }).catch(() => undefined)
     return () => { current = false }
-  }, [acpExpert?.id, acpExpert?.acpCommand, acpExpert?.acpCwd, acpExpert?.acpMode, loading])
+  }, [selected?.id, acpSessionId, acpExpert?.id, acpExpert?.acpCommand, acpExpert?.acpCwd, acpExpert?.acpMode, loading])
 
   const retentionRiskAgents = agentsRequiringProviderDataShare(
     selectedParticipants,
@@ -610,8 +614,9 @@ export default function ChatsScreen() {
   const selectCommand = (name: string) => {
     const textarea = composerRef.current
     const currentInput = textarea?.value ?? input
-    const caret = textarea?.selectionStart ?? currentInput.length
-    const nextInput = `/${name} ${currentInput.slice(caret).trimStart()}`
+    // The whole command word is replaced, wherever the caret is in it; only its input stays.
+    const args = currentInput.replace(/^\s*\/\S*/, '').trimStart()
+    const nextInput = `/${name} ${args}`
     pendingCaretRef.current = name.length + 2
     setInput(nextInput)
     setCommandDraft(null)

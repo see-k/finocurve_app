@@ -146,8 +146,8 @@ interface ElectronAPI {
     agentName?: string
     agents?: { id: string; name: string; description?: string }[]
   }>
-  /** The slash commands an ACP expert's agent offers. */
-  aiAcpCommands?: (payload: { acpCommand?: string; acpCwd?: string; acpMode?: string }) => Promise<{
+  /** The slash commands an ACP expert's agent offers, in the conversation's session when given. */
+  aiAcpCommands?: (payload: { acpCommand?: string; acpCwd?: string; acpMode?: string; sessionId?: string }) => Promise<{
     ok: boolean
     error?: string
     commands: { name: string; description: string; hint?: string }[]

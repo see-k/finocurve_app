@@ -71,4 +71,15 @@ describe('ACP sessions', () => {
     expect(resumeA2ASession(claude, history, 2)).toEqual({ contextId: 'acp_1', newMessageCount: 1 })
     expect(resumeA2ASession({ ...claude, acpMode: 'hosted:codex' }, history, 2)).toBeUndefined()
   })
+
+  it('pins the session to the working folder', () => {
+    const inRepo = { ...claude, acpCwd: ' ~/repo/ ' }
+    const repoRef = a2aSessionRef(inRepo, 'acp_1')!
+    expect(repoRef).toEqual({ ...ref, cwd: '~/repo' })
+    const history = [{ senderAgentId: 'agent-claude', a2aSession: repoRef }, {}]
+    expect(resumeA2ASession({ ...claude, acpCwd: '~/repo' }, history, 2)?.contextId).toBe('acp_1')
+    expect(resumeA2ASession({ ...claude, acpCwd: '~/other' }, history, 2)).toBeUndefined()
+    expect(resumeA2ASession(claude, history, 2)).toBeUndefined()
+    expect(resumeA2ASession(inRepo, [{ senderAgentId: 'agent-claude', a2aSession: ref }, {}], 2)).toBeUndefined()
+  })
 })

@@ -3,13 +3,15 @@ import type { Agent } from '../types/Agent'
 /**
  * Remote conversation a reply belongs to: an A2A context, or an ACP session.
  * Stored on the expert's reply so the next turn continues the same remote session
- * instead of starting a new one. `url` and `agentId` pin it to the configuration
- * that created it: the A2A server URL and agent id, or the ACP command and mode.
+ * instead of starting a new one. `url`, `agentId` and `cwd` pin it to the
+ * configuration that created it: the A2A server URL and agent id, or the ACP
+ * command, mode and working folder (each folder gets its own agent process).
  */
 export interface A2ASessionRef {
   contextId: string
   url: string
   agentId?: string
+  cwd?: string
 }
 
 /** What the main process needs to continue a session. */
@@ -20,18 +22,27 @@ export interface A2ASessionResume {
 }
 
 type A2AAgentFields = Pick<Agent, 'id' | 'provider' | 'a2aUrl' | 'a2aAgentId'> &
-  Partial<Pick<Agent, 'acpCommand' | 'acpMode'>>
+  Partial<Pick<Agent, 'acpCommand' | 'acpMode' | 'acpCwd'>>
+
+/** A working folder as configured, without surrounding space or trailing separators. */
+function normalizeCwd(cwd: string | undefined): string {
+  const value = cwd?.trim() || ''
+  return value.replace(/(?<=.)[\\/]+$/, '')
+}
 
 /** Where an expert's remote sessions live, or null for experts without them. */
-function targetOf(agent: A2AAgentFields | null | undefined): { url: string; agentId: string } | null {
-  if (agent?.provider === 'a2a') return { url: agent.a2aUrl?.trim() || '', agentId: agent.a2aAgentId?.trim() || '' }
-  if (agent?.provider === 'acp') return { url: agent.acpCommand?.trim() || '', agentId: agent.acpMode?.trim() || '' }
+function targetOf(agent: A2AAgentFields | null | undefined): { url: string; agentId: string; cwd: string } | null {
+  if (agent?.provider === 'a2a') return { url: agent.a2aUrl?.trim() || '', agentId: agent.a2aAgentId?.trim() || '', cwd: '' }
+  if (agent?.provider === 'acp') {
+    return { url: agent.acpCommand?.trim() || '', agentId: agent.acpMode?.trim() || '', cwd: normalizeCwd(agent.acpCwd) }
+  }
   return null
 }
 
 function sameTarget(agent: A2AAgentFields, session: A2ASessionRef): boolean {
   const target = targetOf(agent)
-  return !!target && session.url === target.url && (session.agentId || '') === target.agentId
+  return !!target && session.url === target.url && (session.agentId || '') === target.agentId &&
+    (session.cwd || '') === target.cwd
 }
 
 /** Session reference to store on a reply, or undefined for experts without remote sessions. */
@@ -41,7 +52,12 @@ export function a2aSessionRef(
 ): A2ASessionRef | undefined {
   const target = targetOf(agent)
   if (!target || !contextId) return undefined
-  return { contextId, url: target.url, ...(target.agentId ? { agentId: target.agentId } : {}) }
+  return {
+    contextId,
+    url: target.url,
+    ...(target.agentId ? { agentId: target.agentId } : {}),
+    ...(target.cwd ? { cwd: target.cwd } : {}),
+  }
 }
 
 export function isA2ASessionRef(value: unknown): value is A2ASessionRef {
@@ -49,7 +65,8 @@ export function isA2ASessionRef(value: unknown): value is A2ASessionRef {
   const ref = value as Record<string, unknown>
   return typeof ref.contextId === 'string' && ref.contextId !== '' &&
     typeof ref.url === 'string' &&
-    (ref.agentId === undefined || typeof ref.agentId === 'string')
+    (ref.agentId === undefined || typeof ref.agentId === 'string') &&
+    (ref.cwd === undefined || typeof ref.cwd === 'string')
 }
 
 /**

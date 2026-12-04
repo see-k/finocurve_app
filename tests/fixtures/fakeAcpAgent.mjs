@@ -29,7 +29,9 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       return send({ id: msg.id, result: {
         protocolVersion: 1,
         agentCapabilities: { loadSession: false, promptCapabilities: { image: true } },
-        agentInfo: { name: 'fake', title: 'Fake Agent' },
+        agentInfo: process.argv.includes('--hermes')
+          ? { name: 'hermes-glass', title: 'Hermes Glass' }
+          : { name: 'fake', title: 'Fake Agent' },
       } })
     case 'session/new': {
       const id = `s${next++}`
@@ -41,6 +43,8 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       return announce(id, 'a')
     }
     case 'session/set_mode':
+      if (process.argv.includes('--slow-mode')) return // Never answers.
+
       sessions.get(p.sessionId).mode = p.modeId
       sessions.get(p.sessionId).setModes = (sessions.get(p.sessionId).setModes ?? 0) + 1
       send({ id: msg.id, result: {} })
@@ -59,6 +63,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       if (text.startsWith('/mode ')) {
         s.mode = text.slice(6).trim()
         update(p.sessionId, { sessionUpdate: 'current_mode_update', currentModeId: s.mode })
+        announce(p.sessionId, s.mode)
         update(p.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `switched to ${s.mode}` } })
         return send({ id: msg.id, result: { stopReason: 'end_turn' } })
       }

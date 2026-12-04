@@ -46,6 +46,13 @@ describe('ACP config', () => {
     expect(() => splitCommand('"open')).toThrow(/unclosed/)
   })
 
+  it('keeps Windows path separators', () => {
+    const windows = { windows: true }
+    expect(splitCommand('"C:\\Program Files\\Agent\\agent.exe" acp', windows)).toEqual(['C:\\Program Files\\Agent\\agent.exe', 'acp'])
+    expect(splitCommand('C:\\tools\\agent.exe --x \\\\server\\share', windows)).toEqual(['C:\\tools\\agent.exe', '--x', '\\\\server\\share'])
+    expect(splitCommand('agent "say \\"hi\\""', windows)).toEqual(['agent', 'say "hi"'])
+  })
+
   it('parses persona fields with ask as the default policy', () => {
     expect(parseAcpAgentConfig({ acpCommand: '  ' })).toBeNull()
     expect(parseAcpAgentConfig({ acpCommand: ' hg-server acp ', acpMode: 'hosted:claude', acpCwd: '' }))
@@ -119,12 +126,18 @@ describe('streamAcpAgentChat', () => {
     expect(denied).toContainEqual({ type: 'tool_end', toolName: 'Run ls', status: 'error' })
   })
 
-  it('leaves ask-policy requests open and withdraws them when stopped', async () => {
+  it('declines ask-policy requests no other app can approve', async () => {
+    const chunks = await collect({ text: 'tool', config: config({ permissions: 'ask' }) })
+    expect(answer(chunks)).toContain('Atlas asked to use a tool (Run ls), and FinoCurve cannot show the approval')
+    expect(answer(chunks)).toContain('permission:no')
+  })
+
+  it('leaves ask-policy requests to Hermes Glass and withdraws them when stopped', async () => {
     const controller = new AbortController()
     const chunks: ChatStreamChunk[] = []
     const run = (async () => {
       for await (const chunk of streamAcpAgentChat({
-        config: config({ permissions: 'ask' }),
+        config: config({ command: `${command} --hermes`, permissions: 'ask' }),
         expertName: 'Atlas',
         messages: [{ role: 'user', content: 'tool' }],
         signal: controller.signal,
@@ -152,6 +165,15 @@ describe('streamAcpAgentChat', () => {
     expect(Date.now() - started).toBeLessThan(5000)
     // The connection is still usable after a cancel.
     expect(answer(await collect({}))).toMatch(/^turn 1 /)
+  })
+
+  it('stops promptly while the session is still being set up', async () => {
+    const controller = new AbortController()
+    const run = collect({ config: config({ command: `${command} --slow-mode`, mode: 'hosted:claude' }), signal: controller.signal })
+    setTimeout(() => controller.abort(), 300)
+    const started = Date.now()
+    await expect(run).rejects.toThrow(/Aborted/)
+    expect(Date.now() - started).toBeLessThan(5000)
   })
 
   it('fails when the agent ends without text', async () => {
@@ -202,5 +224,15 @@ describe('slash commands', () => {
     const resume = (text: string) => collect({ config: cfg, messages: [{ role: 'user', content: text }], session: { contextId, newMessageCount: 1 } })
     expect(answer(await resume('/mode a'))).toBe('switched to a')
     expect(answer(await resume('hello'))).toMatch(/mode a images 0 setModes 1/)
+  })
+
+  it("lists the conversation's own session commands", async () => {
+    const cfg = config({ command: `${command} --per-session`, mode: 'hosted:claude' })
+    const contextOf = (chunks: ChatStreamChunk[]) => (chunks.find((c) => c.type === 'session') as { contextId: string }).contextId
+    const switched = contextOf(await collect({ config: cfg }))
+    await collect({ config: cfg, messages: [{ role: 'user', content: '/mode a' }], session: { contextId: switched, newMessageCount: 1 } })
+    const other = contextOf(await collect({ config: cfg }))
+    expect((await listAcpCommands(cfg, switched)).map((c) => c.name)).toContain('only-a')
+    expect((await listAcpCommands(cfg, other)).map((c) => c.name)).toContain('only-hosted:claude')
   })
 })

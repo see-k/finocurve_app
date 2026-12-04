@@ -80,7 +80,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     acpCwd?: string
     acpMode?: string
   }) => ipcRenderer.invoke('ai-test-connection', payload),
-  aiAcpCommands: (payload: { acpCommand?: string; acpCwd?: string; acpMode?: string }) =>
+  aiAcpCommands: (payload: { acpCommand?: string; acpCwd?: string; acpMode?: string; sessionId?: string }) =>
     ipcRenderer.invoke('ai-acp-commands', payload),
   aiGenerateInsights: (payload: { documents: unknown[]; portfolioContext?: unknown }) =>
     ipcRenderer.invoke('ai-generate-insights', payload),

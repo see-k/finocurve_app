@@ -12,8 +12,10 @@
  * - `session/update` notifications stream back as chat chunks: message and
  *   thought chunks, tool calls (start and end), and plans.
  * - `session/request_permission` is answered by the expert's policy: allow,
- *   deny, or ask, which leaves it for the agent's own app (Hermes Glass shows
- *   it in its widget) and says so in the reply.
+ *   deny, or ask. Ask leaves it for the agent's own app only when that app can
+ *   approve it (Hermes Glass, in its widget) and says so in the reply; other
+ *   agents could only wait forever, so the tool is declined and the reply says
+ *   how to allow it.
  * - Stopping sends `session/cancel` and answers open permission requests with
  *   `cancelled`, as the protocol asks.
  *
@@ -22,7 +24,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { buildA2APrompt } from '../a2aAgentChat'
 import { isSlashCommand, splitCommand, type AcpAgentConfig, type AcpCommand } from '../acpConfig'
@@ -69,7 +71,7 @@ function str(value: unknown): string {
  */
 export function childPath(): string {
   const home = homedir()
-  const parts = (process.env.PATH ?? '').split(':').filter(Boolean)
+  const parts = (process.env.PATH ?? '').split(delimiter).filter(Boolean)
   const extra = [
     '.local/bin', '.cargo/bin', '.npm-global/bin', '.bun/bin', '.volta/bin', '.claude/local', 'Library/pnpm',
   ].map((dir) => join(home, dir))
@@ -88,7 +90,7 @@ export function childPath(): string {
     } catch {
       return false
     }
-  }).join(':')
+  }).join(delimiter)
 }
 
 /** The agent's working folder: the configured one (with `~/`), else home. */
@@ -121,15 +123,17 @@ export class AcpConnection {
   readonly appliedModes = new Map<string, string>()
   private readonly commandWaiters = new Map<string, () => void>()
   alive = true
+  /** Callers using the connection right now; it is handed back only when idle. */
   busy = 0
   lastUsed = Date.now()
+  idleTimer: ReturnType<typeof setTimeout> | null = null
   agentName = ''
   loadSession = false
   images = false
   ready: Promise<void>
 
   constructor(readonly key: string, command: string, cwd: string) {
-    const words = splitCommand(command)
+    const words = splitCommand(command, { windows: process.platform === 'win32' })
     if (!words.length) throw new Error("The agent's command is empty.")
     const [program, ...args] = words
     const env: NodeJS.ProcessEnv = { ...process.env, PATH: childPath() }
@@ -184,6 +188,8 @@ export class AcpConnection {
   }
 
   kill(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer)
+    this.idleTimer = null
     this.die('The ACP agent was shut down.')
     try {
       this.child.kill()
@@ -310,19 +316,38 @@ export class AcpConnection {
 
 const pool = new Map<string, AcpConnection>()
 
-function reap(): void {
-  const now = Date.now()
-  for (const [key, conn] of pool) {
-    if (!conn.alive || (conn.busy === 0 && now - conn.lastUsed > IDLE_MS)) {
-      conn.kill()
-      pool.delete(key)
-    }
-  }
+function drop(conn: AcpConnection): void {
+  conn.kill()
+  if (pool.get(conn.key) === conn) pool.delete(conn.key)
 }
 
-/** The running, initialized agent for this configuration, started if needed. */
+/** Hands the process back once nobody has used it for IDLE_MS, whether or not ACP is used again. */
+function scheduleIdle(conn: AcpConnection): void {
+  if (conn.idleTimer) clearTimeout(conn.idleTimer)
+  conn.idleTimer = null
+  if (!conn.alive || conn.busy > 0) return
+  conn.idleTimer = setTimeout(() => {
+    conn.idleTimer = null
+    if (conn.busy === 0) drop(conn)
+  }, IDLE_MS)
+  // The timer alone does not keep the app (or a test run) alive.
+  conn.idleTimer.unref?.()
+}
+
+/** Ends one use of a connection from `acpConnection`. */
+export function releaseAcpConnection(conn: AcpConnection): void {
+  conn.busy = Math.max(0, conn.busy - 1)
+  conn.lastUsed = Date.now()
+  scheduleIdle(conn)
+}
+
+/**
+ * The running, initialized agent for this configuration, started if needed.
+ * The connection is held until `releaseAcpConnection`, so it is not handed
+ * back while in use.
+ */
 export async function acpConnection(config: AcpAgentConfig): Promise<{ conn: AcpConnection; cwd: string }> {
-  reap()
+  for (const conn of pool.values()) if (!conn.alive) drop(conn)
   const cwd = resolveCwd(config.cwd)
   const key = JSON.stringify([config.command.trim(), cwd])
   let conn = pool.get(key)
@@ -330,11 +355,14 @@ export async function acpConnection(config: AcpAgentConfig): Promise<{ conn: Acp
     conn = new AcpConnection(key, config.command.trim(), cwd)
     pool.set(key, conn)
   }
+  conn.busy += 1
+  conn.lastUsed = Date.now()
+  scheduleIdle(conn)
   try {
     await conn.ready
   } catch (error) {
-    conn.kill()
-    pool.delete(key)
+    conn.busy -= 1
+    drop(conn)
     throw error
   }
   return { conn, cwd }
@@ -384,12 +412,16 @@ export async function testAcpAgentConnection(config: AcpAgentConfig): Promise<{
 }> {
   try {
     const { conn, cwd } = await acpConnection(config)
-    const { modes } = await newSession(conn, cwd)
-    const name = conn.agentName || 'the ACP agent'
-    if (config.mode && modes.length > 0 && !modes.some((mode) => mode.id === config.mode)) {
-      return { ok: false, error: `${name} does not offer a mode "${config.mode}".`, agentName: name, agents: modes }
+    try {
+      const { modes } = await newSession(conn, cwd)
+      const name = conn.agentName || 'the ACP agent'
+      if (config.mode && modes.length > 0 && !modes.some((mode) => mode.id === config.mode)) {
+        return { ok: false, error: `${name} does not offer a mode "${config.mode}".`, agentName: name, agents: modes }
+      }
+      return { ok: true, agentName: name, agents: modes }
+    } finally {
+      releaseAcpConnection(conn)
     }
-    return { ok: true, agentName: name, agents: modes }
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : 'Could not start the ACP agent.' }
   }
@@ -405,12 +437,26 @@ export function parseAcpCommands(list: unknown): AcpCommand[] {
 }
 
 /**
- * The slash commands this expert's agent offers in its configured mode: from
+ * The slash commands this expert's agent offers. For a conversation whose
+ * session this process holds (`sessionId`), that session's own list, since its
+ * mode may have been switched inside it. Otherwise the configured mode's: from
  * a session already open in that mode, else from a fresh one.
  */
-export async function listAcpCommands(config: AcpAgentConfig): Promise<AcpCommand[]> {
+export async function listAcpCommands(config: AcpAgentConfig, sessionId?: string): Promise<AcpCommand[]> {
   const { conn, cwd } = await acpConnection(config)
-  const mode = config.mode ?? ''
+  try {
+    return await commandsOf(conn, cwd, config.mode ?? '', sessionId)
+  } finally {
+    releaseAcpConnection(conn)
+  }
+}
+
+async function commandsOf(conn: AcpConnection, cwd: string, mode: string, sessionId: string | undefined): Promise<AcpCommand[]> {
+  if (sessionId && conn.sessions.has(sessionId)) {
+    await conn.waitForCommands(sessionId, COMMANDS_WAIT_MS)
+    const own = conn.commands.get(sessionId)
+    if (own) return own
+  }
   const open = [...conn.commands.keys()].reverse().find((id) => (conn.appliedModes.get(id) ?? '') === mode)
   if (open) return conn.commands.get(open)!
   const { id } = await newSession(conn, cwd)
@@ -426,6 +472,15 @@ export async function listAcpCommands(config: AcpAgentConfig): Promise<AcpComman
     await conn.waitForCommands(id, COMMANDS_WAIT_MS)
   }
   return conn.commands.get(id) ?? []
+}
+
+/**
+ * Whether the agent's own app can approve a permission request FinoCurve
+ * leaves open. Hermes Glass shows them in its widget; a plain stdio agent has
+ * nowhere else to ask, so a request left open would never be answered.
+ */
+export function approvesElsewhere(agentName: string): boolean {
+  return /hermes/i.test(agentName)
 }
 
 /** The option a policy picks, or null to leave the request to someone else. */
@@ -511,9 +566,27 @@ export interface AcpStreamOptions {
 export async function* streamAcpAgentChat(options: AcpStreamOptions): AsyncGenerator<ChatStreamChunk, void, unknown> {
   const { config, signal, expertName } = options
   if (signal?.aborted) throw abortError()
-  const { conn, cwd } = await acpConnection(config)
-  conn.busy += 1
-  conn.lastUsed = Date.now()
+
+  // Stop must release the chat at once while the agent is still starting or
+  // opening the session, not only once the prompt runs: every setup wait races this.
+  let rejectAborted: (error: Error) => void = () => undefined
+  const abortedSetup = new Promise<never>((_, reject) => { rejectAborted = reject })
+  abortedSetup.catch(() => undefined)
+  const untilStopped = <T>(promise: Promise<T>): Promise<T> => Promise.race([promise, abortedSetup])
+  const onSetupAbort = () => rejectAborted(abortError())
+  signal?.addEventListener('abort', onSetupAbort, { once: true })
+
+  const starting = acpConnection(config)
+  let started: Awaited<typeof starting>
+  try {
+    started = await untilStopped(starting)
+  } catch (error) {
+    signal?.removeEventListener('abort', onSetupAbort)
+    // Stopped while it started: hand it back once it is up.
+    starting.then(({ conn }) => releaseAcpConnection(conn), () => undefined)
+    throw error
+  }
+  const { conn, cwd } = started
 
   const queue: ({ chunk: ChatStreamChunk } | { done: true; result?: unknown; error?: unknown })[] = []
   let wake: (() => void) | null = null
@@ -527,6 +600,7 @@ export async function* streamAcpAgentChat(options: AcpStreamOptions): AsyncGener
   let aborted = false
 
   const onAbort = () => {
+    if (aborted) return
     aborted = true
     for (const id of openPermissions) conn.respond(id, { outcome: { outcome: 'cancelled' } })
     openPermissions.clear()
@@ -535,6 +609,7 @@ export async function* streamAcpAgentChat(options: AcpStreamOptions): AsyncGener
     setTimeout(() => push({ done: true, error: abortError() }), CANCEL_GRACE_MS)
   }
   signal?.addEventListener('abort', onAbort, { once: true })
+  if (signal?.aborted) onAbort()
 
   try {
     // Continue the conversation's session if this process holds it (or can reload it).
@@ -545,20 +620,22 @@ export async function* streamAcpAgentChat(options: AcpStreamOptions): AsyncGener
       resumed = true
     } else if (wanted && conn.loadSession) {
       try {
-        await conn.request('session/load', { sessionId: wanted, cwd, mcpServers: [] }, SETUP_TIMEOUT_MS)
+        await untilStopped(conn.request('session/load', { sessionId: wanted, cwd, mcpServers: [] }, SETUP_TIMEOUT_MS))
         conn.sessions.add(wanted)
         sessionId = wanted
         resumed = true
       } catch {
+        if (aborted || signal?.aborted) throw abortError()
         // Not reloadable: a new session with the recent transcript below.
       }
     }
-    if (!sessionId) sessionId = (await newSession(conn, cwd)).id
+    if (!sessionId) sessionId = (await untilStopped(newSession(conn, cwd))).id
     if (aborted || signal?.aborted) throw abortError()
     // Only when FinoCurve has not selected it here yet: a mode the user switched
     // to inside the conversation (Hermes Glass: /agent) stays.
     if (config.mode && conn.appliedModes.get(sessionId) !== config.mode) {
-      await conn.setMode(sessionId, config.mode).catch((error) => {
+      await untilStopped(conn.setMode(sessionId, config.mode)).catch((error) => {
+        if (aborted || signal?.aborted) throw abortError()
         throw new Error(`Could not switch ${expertName} to mode "${config.mode}": ${error instanceof Error ? error.message : error}`)
       })
     }
@@ -587,20 +664,25 @@ export async function* streamAcpAgentChat(options: AcpStreamOptions): AsyncGener
         .map(asObject)
         .map((o) => ({ optionId: str(o.optionId), kind: str(o.kind) }))
         .filter((o) => o.optionId)
-      const choice = choosePermission(options, config.permissions)
+      const title = str(asObject(params.toolCall).title).trim()
+      const note = (content: string) => push({ chunk: { type: 'answer', content: `${translator.hasText ? '\n\n' : ''}${content}\n\n` } })
+      let choice = choosePermission(options, config.permissions)
+      // Nothing else can approve it: decline instead of waiting forever.
+      const declined = choice === null && !approvesElsewhere(conn.agentName)
+      if (declined) choice = choosePermission(options, 'deny')
       if (choice === 'cancel') {
         conn.respond(id, { outcome: { outcome: 'cancelled' } })
       } else if (choice) {
         conn.respond(id, { outcome: { outcome: 'selected', optionId: choice.optionId } })
       } else {
         openPermissions.add(id)
-        const title = str(asObject(params.toolCall).title).trim()
-        push({ chunk: {
-          type: 'answer',
-          content: `${translator.hasText ? '\n\n' : ''}> ⏸ ${expertName} is waiting for approval${title ? `: ${title}` : ''}. ` +
-            "Approve it in the agent's own app (Hermes Glass: the widget), or set this expert's tool permissions " +
-            'to allow or deny. This reply continues once it is answered.\n\n',
-        } })
+        note(`> ⏸ ${expertName} is waiting for approval${title ? `: ${title}` : ''}. ` +
+          'Approve or reject it in Hermes Glass (the widget); this reply continues once it is answered. ' +
+          "To stop waiting, stop this reply. A change to this expert's tool permissions applies from the next request.")
+      }
+      if (declined) {
+        note(`> ⛔ ${expertName} asked to use a tool${title ? ` (${title})` : ''}, and FinoCurve cannot show the approval, ` +
+          "so it was declined. To let it run tools, set this expert's tool permissions to allow.")
       }
     })
 
@@ -635,7 +717,7 @@ export async function* streamAcpAgentChat(options: AcpStreamOptions): AsyncGener
     }
     // Requests left for another app to answer are withdrawn with the turn.
     for (const id of openPermissions) conn.respond(id, { outcome: { outcome: 'cancelled' } })
-    conn.busy -= 1
-    conn.lastUsed = Date.now()
+    signal?.removeEventListener('abort', onSetupAbort)
+    releaseAcpConnection(conn)
   }
 }

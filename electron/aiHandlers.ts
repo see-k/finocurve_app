@@ -604,12 +604,13 @@ export function registerAIHandlers(): void {
 
   ipcMain.handle('ai-acp-commands', async (
     _event,
-    payload: { acpCommand?: string; acpCwd?: string; acpMode?: string },
+    payload: { acpCommand?: string; acpCwd?: string; acpMode?: string; sessionId?: string },
   ) => {
     const config = parseAcpAgentConfig(payload)
     if (!config) return { ok: false, commands: [], error: 'The expert has no ACP command.' }
     try {
-      return { ok: true, commands: await listAcpCommands(config) }
+      const sessionId = typeof payload.sessionId === 'string' && payload.sessionId ? payload.sessionId : undefined
+      return { ok: true, commands: await listAcpCommands(config, sessionId) }
     } catch (error) {
       return { ok: false, commands: [], error: error instanceof Error ? error.message : String(error) }
     }
