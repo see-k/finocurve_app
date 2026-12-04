@@ -1,9 +1,10 @@
 import type { Agent } from '../types/Agent'
 
 /**
- * Remote A2A conversation a reply belongs to. Stored on the expert's reply so the
- * next turn continues the same remote session instead of starting a new one.
- * The URL and agent id pin it to the configuration that created it.
+ * Remote conversation a reply belongs to: an A2A context, or an ACP session.
+ * Stored on the expert's reply so the next turn continues the same remote session
+ * instead of starting a new one. `url` and `agentId` pin it to the configuration
+ * that created it: the A2A server URL and agent id, or the ACP command and mode.
  */
 export interface A2ASessionRef {
   contextId: string
@@ -18,21 +19,29 @@ export interface A2ASessionResume {
   newMessageCount: number
 }
 
-type A2AAgentFields = Pick<Agent, 'id' | 'provider' | 'a2aUrl' | 'a2aAgentId'>
+type A2AAgentFields = Pick<Agent, 'id' | 'provider' | 'a2aUrl' | 'a2aAgentId'> &
+  Partial<Pick<Agent, 'acpCommand' | 'acpMode'>>
 
-function sameTarget(agent: A2AAgentFields, session: A2ASessionRef): boolean {
-  return session.url === (agent.a2aUrl?.trim() || '') &&
-    (session.agentId || '') === (agent.a2aAgentId?.trim() || '')
+/** Where an expert's remote sessions live, or null for experts without them. */
+function targetOf(agent: A2AAgentFields | null | undefined): { url: string; agentId: string } | null {
+  if (agent?.provider === 'a2a') return { url: agent.a2aUrl?.trim() || '', agentId: agent.a2aAgentId?.trim() || '' }
+  if (agent?.provider === 'acp') return { url: agent.acpCommand?.trim() || '', agentId: agent.acpMode?.trim() || '' }
+  return null
 }
 
-/** Session reference to store on a reply, or undefined for non-A2A experts. */
+function sameTarget(agent: A2AAgentFields, session: A2ASessionRef): boolean {
+  const target = targetOf(agent)
+  return !!target && session.url === target.url && (session.agentId || '') === target.agentId
+}
+
+/** Session reference to store on a reply, or undefined for experts without remote sessions. */
 export function a2aSessionRef(
   agent: A2AAgentFields | null | undefined,
   contextId: string | undefined,
 ): A2ASessionRef | undefined {
-  if (agent?.provider !== 'a2a' || !contextId) return undefined
-  const agentId = agent.a2aAgentId?.trim()
-  return { contextId, url: agent.a2aUrl?.trim() || '', ...(agentId ? { agentId } : {}) }
+  const target = targetOf(agent)
+  if (!target || !contextId) return undefined
+  return { contextId, url: target.url, ...(target.agentId ? { agentId: target.agentId } : {}) }
 }
 
 export function isA2ASessionRef(value: unknown): value is A2ASessionRef {
@@ -54,7 +63,7 @@ export function resumeA2ASession(
   history: readonly { senderAgentId?: string; a2aSession?: A2ASessionRef }[],
   sentMessageCount: number,
 ): A2ASessionResume | undefined {
-  if (agent?.provider !== 'a2a') return undefined
+  if (!agent || !targetOf(agent)) return undefined
   for (let index = history.length - 1; index >= 0; index -= 1) {
     const message = history[index]
     if (message.senderAgentId !== agent.id) continue

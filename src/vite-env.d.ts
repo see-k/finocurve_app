@@ -120,7 +120,7 @@ interface ElectronAPI {
   aiCheckConnection?: () => Promise<{ ok: boolean; error?: string; modelCount?: number }>
   aiOllamaListModels?: (baseUrl?: string) => Promise<{ models: string[]; error?: string }>
   aiTestConnection?: (payload: {
-    provider: 'ollama' | 'bedrock' | 'azure' | 'slack' | 'a2a'
+    provider: 'ollama' | 'bedrock' | 'azure' | 'slack' | 'a2a' | 'acp'
     model?: string
     ollamaBaseUrl?: string
     bedrockRegion?: string
@@ -135,6 +135,9 @@ interface ElectronAPI {
     a2aUrl?: string
     a2aToken?: string
     a2aAgentId?: string
+    acpCommand?: string
+    acpCwd?: string
+    acpMode?: string
   }) => Promise<{
     ok: boolean
     error?: string
@@ -142,6 +145,12 @@ interface ElectronAPI {
     dmChannel?: string
     agentName?: string
     agents?: { id: string; name: string; description?: string }[]
+  }>
+  /** The slash commands an ACP expert's agent offers. */
+  aiAcpCommands?: (payload: { acpCommand?: string; acpCwd?: string; acpMode?: string }) => Promise<{
+    ok: boolean
+    error?: string
+    commands: { name: string; description: string; hint?: string }[]
   }>
   aiGenerateInsights?: (payload: { documents: { key: string; fileName: string; source: 'cloud' | 'local' }[]; portfolioContext?: unknown }) => Promise<{ insights: { documentKey: string; documentName: string; summary: string; riskRelevantPoints: string[]; recommendations: string[] }[] }>
   aiChatStream?: (payload: {

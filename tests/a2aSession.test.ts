@@ -56,3 +56,19 @@ describe('resumeA2ASession', () => {
       .toBeUndefined()
   })
 })
+
+describe('ACP sessions', () => {
+  const claude = { id: 'agent-claude', provider: 'acp' as const, acpCommand: 'hg-server acp', acpMode: 'hosted:claude' }
+  const ref = { contextId: 'acp_1', url: 'hg-server acp', agentId: 'hosted:claude' }
+
+  it('pins the session to the command and mode', () => {
+    expect(a2aSessionRef(claude, 'acp_1')).toEqual(ref)
+    expect(a2aSessionRef({ ...claude, acpMode: '' }, 'acp_1')).toEqual({ contextId: 'acp_1', url: 'hg-server acp' })
+  })
+
+  it('resumes until the mode changes', () => {
+    const history = [{ senderAgentId: 'agent-claude', a2aSession: ref }, {}]
+    expect(resumeA2ASession(claude, history, 2)).toEqual({ contextId: 'acp_1', newMessageCount: 1 })
+    expect(resumeA2ASession({ ...claude, acpMode: 'hosted:codex' }, history, 2)).toBeUndefined()
+  })
+})

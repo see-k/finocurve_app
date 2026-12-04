@@ -1,0 +1,641 @@
+/**
+ * ACP (Agent Client Protocol) expert client. Runs in the Electron main
+ * process only: it starts the agent as a child process and speaks JSON-RPC
+ * over its stdio, one message per line (https://agentclientprotocol.com).
+ *
+ * - One process per command and working folder, kept warm between turns and
+ *   handed back after a while idle. Each FinoCurve conversation is an ACP
+ *   session in it; its id is stored on the expert's reply (like an A2A
+ *   context id) so the next turn continues it. A session the process no
+ *   longer holds is reloaded when the agent can (`session/load`), or started
+ *   again with the recent transcript.
+ * - `session/update` notifications stream back as chat chunks: message and
+ *   thought chunks, tool calls (start and end), and plans.
+ * - `session/request_permission` is answered by the expert's policy: allow,
+ *   deny, or ask, which leaves it for the agent's own app (Hermes Glass shows
+ *   it in its widget) and says so in the reply.
+ * - Stopping sends `session/cancel` and answers open permission requests with
+ *   `cancelled`, as the protocol asks.
+ *
+ * FinoCurve offers the agent no file system or terminal: the agent uses its own.
+ */
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { existsSync, readdirSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { buildA2APrompt } from '../a2aAgentChat'
+import { isSlashCommand, splitCommand, type AcpAgentConfig, type AcpCommand } from '../acpConfig'
+import type { ChatAttachment, ChatContext, ChatMessage, ChatStreamChunk } from '../types'
+
+export const ACP_PROTOCOL_VERSION = 1
+const SETUP_TIMEOUT_MS = 120_000
+const IDLE_MS = 15 * 60_000
+const CANCEL_GRACE_MS = 8_000
+const STDERR_LINES = 20
+/** How long to wait for an agent's command list once a session is open. */
+const COMMANDS_WAIT_MS = 2_000
+
+type Json = Record<string, unknown>
+
+export interface AcpMode {
+  id: string
+  name: string
+  description?: string
+}
+
+interface PermissionOption {
+  optionId: string
+  kind: string
+}
+
+function abortError(): Error {
+  const error = new Error('Aborted')
+  error.name = 'AbortError'
+  return error
+}
+
+function asObject(value: unknown): Json {
+  return value && typeof value === 'object' ? (value as Json) : {}
+}
+
+function str(value: unknown): string {
+  return typeof value === 'string' ? value : ''
+}
+
+/**
+ * The PATH a child gets: FinoCurve's own, then the folders CLIs are usually
+ * installed in. An app started from Finder has only the bare system PATH.
+ */
+export function childPath(): string {
+  const home = homedir()
+  const parts = (process.env.PATH ?? '').split(':').filter(Boolean)
+  const extra = [
+    '.local/bin', '.cargo/bin', '.npm-global/bin', '.bun/bin', '.volta/bin', '.claude/local', 'Library/pnpm',
+  ].map((dir) => join(home, dir))
+  try {
+    const nvm = join(home, '.nvm/versions/node')
+    extra.push(...readdirSync(nvm).sort().reverse().map((version) => join(nvm, version, 'bin')))
+  } catch {
+    // No nvm.
+  }
+  extra.push('/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin')
+  for (const dir of extra) if (!parts.includes(dir)) parts.push(dir)
+  // A PATH entry that is a file (not a folder) makes spawn fail with ENOTDIR.
+  return parts.filter((dir) => {
+    try {
+      return statSync(dir).isDirectory()
+    } catch {
+      return false
+    }
+  }).join(':')
+}
+
+/** The agent's working folder: the configured one (with `~/`), else home. */
+export function resolveCwd(cwd: string | undefined): string {
+  const value = cwd?.trim() || ''
+  const resolved = !value ? homedir() : value.startsWith('~/') ? join(homedir(), value.slice(2)) : value
+  if (!existsSync(resolved)) throw new Error(`The working folder ${resolved} does not exist.`)
+  return resolved
+}
+
+class RpcError extends Error {
+  constructor(readonly code: number, message: string) {
+    super(message)
+  }
+}
+
+/** One running agent process and the JSON-RPC conversation with it. */
+export class AcpConnection {
+  private readonly child: ChildProcessWithoutNullStreams
+  private nextId = 1
+  private readonly pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>()
+  private readonly updateListeners = new Map<string, (update: Json) => void>()
+  private readonly permissionListeners = new Map<string, (id: unknown, params: Json) => void>()
+  private readonly stderr: string[] = []
+  private deathReason = ''
+  readonly sessions = new Set<string>()
+  /** The slash commands each session was last offered, most recent last. */
+  readonly commands = new Map<string, AcpCommand[]>()
+  /** The mode FinoCurve last selected in each session. */
+  readonly appliedModes = new Map<string, string>()
+  private readonly commandWaiters = new Map<string, () => void>()
+  alive = true
+  busy = 0
+  lastUsed = Date.now()
+  agentName = ''
+  loadSession = false
+  images = false
+  ready: Promise<void>
+
+  constructor(readonly key: string, command: string, cwd: string) {
+    const words = splitCommand(command)
+    if (!words.length) throw new Error("The agent's command is empty.")
+    const [program, ...args] = words
+    const env: NodeJS.ProcessEnv = { ...process.env, PATH: childPath() }
+    // ELECTRON_RUN_AS_NODE and friends must not leak into a Node-based agent.
+    delete env.ELECTRON_RUN_AS_NODE
+    this.child = spawn(program!.startsWith('~/') ? join(homedir(), program!.slice(2)) : program!, args, {
+      cwd,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    this.child.on('error', (error: NodeJS.ErrnoException) => {
+      this.die(error.code === 'ENOENT'
+        ? `Could not start ${program}: it was not found. Enter its full path (for Hermes Glass, e.g. /path/to/hg-server acp).`
+        : `Could not start ${program}: ${error.message}`)
+    })
+    this.child.on('exit', (code, signal) => {
+      const how = signal ? `was stopped (${signal})` : `exited${code === null ? '' : ` with code ${code}`}`
+      const said = this.stderr.join('\n').trim()
+      this.die(`The ACP agent ${how}${said ? `: ${said.slice(-600)}` : '.'}`)
+    })
+    this.child.stdin.on('error', () => undefined)
+    createInterface({ input: this.child.stdout }).on('line', (line) => this.onLine(line))
+    createInterface({ input: this.child.stderr }).on('line', (line) => {
+      if (!line.trim()) return
+      this.stderr.push(line)
+      if (this.stderr.length > STDERR_LINES) this.stderr.shift()
+    })
+    this.ready = this.initialize()
+    // A failed start is reported to whoever awaits `ready`; never unhandled.
+    this.ready.catch(() => undefined)
+  }
+
+  private async initialize(): Promise<void> {
+    const result = asObject(await this.request('initialize', {
+      protocolVersion: ACP_PROTOCOL_VERSION,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      clientInfo: { name: 'finocurve', title: 'FinoCurve', version: '1' },
+    }, SETUP_TIMEOUT_MS))
+    const caps = asObject(result.agentCapabilities)
+    this.loadSession = caps.loadSession === true
+    this.images = asObject(caps.promptCapabilities).image === true
+    const info = asObject(result.agentInfo)
+    this.agentName = str(info.title) || str(info.name)
+  }
+
+  private die(reason: string): void {
+    if (!this.alive) return
+    this.alive = false
+    this.deathReason = reason
+    for (const { reject } of this.pending.values()) reject(new Error(reason))
+    this.pending.clear()
+  }
+
+  kill(): void {
+    this.die('The ACP agent was shut down.')
+    try {
+      this.child.kill()
+    } catch {
+      // Already gone.
+    }
+  }
+
+  private send(message: Json): void {
+    if (!this.alive) return
+    this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
+  }
+
+  request(method: string, params: Json, timeoutMs?: number): Promise<unknown> {
+    if (!this.alive) return Promise.reject(new Error(this.deathReason || 'The ACP agent is not running.'))
+    const id = this.nextId++
+    return new Promise((resolve, reject) => {
+      const timer = timeoutMs
+        ? setTimeout(() => {
+          this.pending.delete(id)
+          reject(new Error(`The ACP agent did not answer ${method} within ${Math.round(timeoutMs / 1000)} seconds.`))
+        }, timeoutMs)
+        : null
+      this.pending.set(id, {
+        resolve: (value) => { if (timer) clearTimeout(timer); resolve(value) },
+        reject: (error) => { if (timer) clearTimeout(timer); reject(error) },
+      })
+      this.send({ id, method, params })
+    })
+  }
+
+  notify(method: string, params: Json): void {
+    this.send({ method, params })
+  }
+
+  respond(id: unknown, result: unknown): void {
+    this.send({ id, result })
+  }
+
+  /** Resolves once the session has a command list, or after `ms`. */
+  waitForCommands(sessionId: string, ms: number): Promise<void> {
+    if (this.commands.has(sessionId)) return Promise.resolve()
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer)
+        this.commandWaiters.delete(sessionId)
+        resolve()
+      }
+      const timer = setTimeout(done, ms)
+      this.commandWaiters.set(sessionId, done)
+    })
+  }
+
+  /** Select a session's mode; remembered first, since its effects can arrive with the reply. */
+  async setMode(sessionId: string, mode: string): Promise<void> {
+    const before = this.appliedModes.get(sessionId)
+    this.appliedModes.set(sessionId, mode)
+    try {
+      await this.request('session/set_mode', { sessionId, modeId: mode }, SETUP_TIMEOUT_MS)
+    } catch (error) {
+      if (before === undefined) this.appliedModes.delete(sessionId)
+      else this.appliedModes.set(sessionId, before)
+      throw error
+    }
+  }
+
+  onUpdate(sessionId: string, listener: ((update: Json) => void) | null): void {
+    if (listener) this.updateListeners.set(sessionId, listener)
+    else this.updateListeners.delete(sessionId)
+  }
+
+  onPermission(sessionId: string, listener: ((id: unknown, params: Json) => void) | null): void {
+    if (listener) this.permissionListeners.set(sessionId, listener)
+    else this.permissionListeners.delete(sessionId)
+  }
+
+  private onLine(line: string): void {
+    let message: Json
+    try {
+      message = asObject(JSON.parse(line))
+    } catch {
+      return
+    }
+    const method = str(message.method)
+    const hasId = message.id !== undefined && message.id !== null
+    if (!method && hasId) {
+      const waiter = typeof message.id === 'number' ? this.pending.get(message.id) : undefined
+      if (!waiter) return
+      this.pending.delete(message.id as number)
+      if (message.error) {
+        const error = asObject(message.error)
+        const code = typeof error.code === 'number' ? error.code : 0
+        waiter.reject(new RpcError(code, str(error.message) || `The ACP agent returned error ${code}.`))
+      } else {
+        waiter.resolve(message.result ?? null)
+      }
+      return
+    }
+    const params = asObject(message.params)
+    const sessionId = str(params.sessionId)
+    if (method === 'session/update') {
+      const update = asObject(params.update)
+      if (str(update.sessionUpdate) === 'available_commands_update') {
+        this.commands.delete(sessionId)
+        this.commands.set(sessionId, parseAcpCommands(update.availableCommands))
+        this.commandWaiters.get(sessionId)?.()
+        return
+      }
+      this.updateListeners.get(sessionId)?.(update)
+      return
+    }
+    if (method === 'session/request_permission' && hasId) {
+      const listener = this.permissionListeners.get(sessionId)
+      if (listener) listener(message.id, params)
+      // Nobody is in this session's turn: nothing can be approved.
+      else this.respond(message.id, { outcome: { outcome: 'cancelled' } })
+      return
+    }
+    if (hasId) {
+      this.send({ id: message.id, error: { code: -32601, message: `FinoCurve does not offer ${method}.` } })
+    }
+  }
+}
+
+const pool = new Map<string, AcpConnection>()
+
+function reap(): void {
+  const now = Date.now()
+  for (const [key, conn] of pool) {
+    if (!conn.alive || (conn.busy === 0 && now - conn.lastUsed > IDLE_MS)) {
+      conn.kill()
+      pool.delete(key)
+    }
+  }
+}
+
+/** The running, initialized agent for this configuration, started if needed. */
+export async function acpConnection(config: AcpAgentConfig): Promise<{ conn: AcpConnection; cwd: string }> {
+  reap()
+  const cwd = resolveCwd(config.cwd)
+  const key = JSON.stringify([config.command.trim(), cwd])
+  let conn = pool.get(key)
+  if (!conn || !conn.alive) {
+    conn = new AcpConnection(key, config.command.trim(), cwd)
+    pool.set(key, conn)
+  }
+  try {
+    await conn.ready
+  } catch (error) {
+    conn.kill()
+    pool.delete(key)
+    throw error
+  }
+  return { conn, cwd }
+}
+
+/** Stop every agent process (app quit). */
+export function shutdownAcpAgents(): void {
+  for (const conn of pool.values()) conn.kill()
+  pool.clear()
+}
+
+function modesOf(result: unknown): AcpMode[] {
+  const modes = asObject(asObject(result).modes)
+  return (Array.isArray(modes.availableModes) ? modes.availableModes : [])
+    .map(asObject)
+    .filter((mode) => str(mode.id))
+    .map((mode) => ({
+      id: str(mode.id),
+      name: str(mode.name) || str(mode.id),
+      ...(str(mode.description) ? { description: str(mode.description) } : {}),
+    }))
+}
+
+function signInHint(error: unknown): Error {
+  const message = error instanceof Error ? error.message : String(error)
+  if (error instanceof RpcError && (error.code === -32000 || /auth|sign.?in|log.?in/i.test(message))) {
+    return new Error(`${message} Sign in with the agent's own CLI first, then try again.`)
+  }
+  return error instanceof Error ? error : new Error(message)
+}
+
+async function newSession(conn: AcpConnection, cwd: string): Promise<{ id: string; modes: AcpMode[] }> {
+  const result = asObject(await conn.request('session/new', { cwd, mcpServers: [] }, SETUP_TIMEOUT_MS).catch((error) => {
+    throw signInHint(error)
+  }))
+  const id = str(result.sessionId)
+  if (!id) throw new Error('The ACP agent opened a session without an id.')
+  conn.sessions.add(id)
+  return { id, modes: modesOf(result) }
+}
+
+export async function testAcpAgentConnection(config: AcpAgentConfig): Promise<{
+  ok: boolean
+  error?: string
+  agentName?: string
+  agents?: AcpMode[]
+}> {
+  try {
+    const { conn, cwd } = await acpConnection(config)
+    const { modes } = await newSession(conn, cwd)
+    const name = conn.agentName || 'the ACP agent'
+    if (config.mode && modes.length > 0 && !modes.some((mode) => mode.id === config.mode)) {
+      return { ok: false, error: `${name} does not offer a mode "${config.mode}".`, agentName: name, agents: modes }
+    }
+    return { ok: true, agentName: name, agents: modes }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : 'Could not start the ACP agent.' }
+  }
+}
+
+/** An `availableCommands` list, cleaned. */
+export function parseAcpCommands(list: unknown): AcpCommand[] {
+  return (Array.isArray(list) ? list : [])
+    .map(asObject)
+    .map((c) => ({ name: str(c.name).trim().replace(/^\//, ''), description: str(c.description), hint: str(asObject(c.input).hint) }))
+    .filter((c) => c.name)
+    .map(({ hint, ...c }) => (hint ? { ...c, hint } : c))
+}
+
+/**
+ * The slash commands this expert's agent offers in its configured mode: from
+ * a session already open in that mode, else from a fresh one.
+ */
+export async function listAcpCommands(config: AcpAgentConfig): Promise<AcpCommand[]> {
+  const { conn, cwd } = await acpConnection(config)
+  const mode = config.mode ?? ''
+  const open = [...conn.commands.keys()].reverse().find((id) => (conn.appliedModes.get(id) ?? '') === mode)
+  if (open) return conn.commands.get(open)!
+  const { id } = await newSession(conn, cwd)
+  if (mode) {
+    // The mode's own list replaces the one the session opened with.
+    await conn.waitForCommands(id, 300)
+    const opened = conn.commands.get(id)
+    conn.commands.delete(id)
+    await conn.setMode(id, mode)
+    await conn.waitForCommands(id, COMMANDS_WAIT_MS)
+    if (!conn.commands.has(id) && opened) conn.commands.set(id, opened)
+  } else {
+    await conn.waitForCommands(id, COMMANDS_WAIT_MS)
+  }
+  return conn.commands.get(id) ?? []
+}
+
+/** The option a policy picks, or null to leave the request to someone else. */
+export function choosePermission(options: PermissionOption[], policy: AcpAgentConfig['permissions']): PermissionOption | null | 'cancel' {
+  const pick = (...kinds: string[]) => kinds.map((kind) => options.find((o) => o.kind === kind)).find(Boolean) ?? null
+  if (policy === 'allow') return pick('allow_once', 'allow_always') ?? 'cancel'
+  if (policy === 'deny') return pick('reject_once', 'reject_always') ?? 'cancel'
+  return null
+}
+
+/** A plan as a checklist: ☑ done, ◐ in progress, ☐ pending. */
+export function planText(entries: unknown): string {
+  return (Array.isArray(entries) ? entries : [])
+    .map(asObject)
+    .filter((entry) => str(entry.content))
+    .map((entry) => `${entry.status === 'completed' ? '☑' : entry.status === 'in_progress' ? '◐' : '☐'} ${str(entry.content)}`)
+    .join('\n')
+}
+
+/**
+ * Turns `session/update` notifications into chat chunks, remembering tool
+ * titles so a tool's end is reported under the name its start used.
+ */
+export class AcpUpdateTranslator {
+  private readonly tools = new Map<string, string>()
+  private readonly ended = new Set<string>()
+  hasText = false
+
+  translate(update: Json): ChatStreamChunk[] {
+    const kind = str(update.sessionUpdate)
+    const text = str(asObject(update.content).text)
+    if (kind === 'agent_message_chunk') {
+      if (!text) return []
+      this.hasText = true
+      return [{ type: 'answer', content: text }]
+    }
+    if (kind === 'agent_thought_chunk') return text ? [{ type: 'reasoning', content: text }] : []
+    if (kind === 'plan') {
+      const plan = planText(update.entries)
+      return plan ? [{ type: 'reasoning', content: `Plan:\n${plan}\n` }] : []
+    }
+    if (kind === 'tool_call' || kind === 'tool_call_update') {
+      const id = str(update.toolCallId)
+      if (!id) return []
+      const out: ChatStreamChunk[] = []
+      const title = str(update.title).trim()
+      if (!this.tools.has(id)) {
+        const name = title || str(update.kind) || 'tool'
+        this.tools.set(id, name)
+        out.push({ type: 'tool_start', toolName: name })
+      }
+      const status = str(update.status)
+      if ((status === 'completed' || status === 'failed') && !this.ended.has(id)) {
+        this.ended.add(id)
+        out.push({ type: 'tool_end', toolName: this.tools.get(id)!, status: status === 'failed' ? 'error' : 'success' })
+      }
+      return out
+    }
+    return []
+  }
+}
+
+/** The latest user message's images, as ACP image blocks. */
+function imageBlocks(messages: ChatMessage[]): { blocks: Json[]; forwarded: Set<ChatAttachment> } {
+  const latest = [...messages].reverse().find((message) => message.role === 'user')
+  const images = (latest?.attachments ?? []).filter((file) => file.mimeType.startsWith('image/'))
+  return {
+    blocks: images.map((file) => ({ type: 'image', mimeType: file.mimeType, data: file.dataBase64 })),
+    forwarded: new Set(images),
+  }
+}
+
+export interface AcpStreamOptions {
+  config: AcpAgentConfig
+  expertName: string
+  messages: ChatMessage[]
+  groupChat?: ChatContext['groupChat']
+  /** Continue this ACP session; only the trailing unseen messages are sent. */
+  session?: ChatContext['a2aSession']
+  signal?: AbortSignal
+}
+
+export async function* streamAcpAgentChat(options: AcpStreamOptions): AsyncGenerator<ChatStreamChunk, void, unknown> {
+  const { config, signal, expertName } = options
+  if (signal?.aborted) throw abortError()
+  const { conn, cwd } = await acpConnection(config)
+  conn.busy += 1
+  conn.lastUsed = Date.now()
+
+  const queue: ({ chunk: ChatStreamChunk } | { done: true; result?: unknown; error?: unknown })[] = []
+  let wake: (() => void) | null = null
+  const push = (item: (typeof queue)[number]) => {
+    queue.push(item)
+    wake?.()
+    wake = null
+  }
+  const openPermissions = new Set<unknown>()
+  let sessionId = ''
+  let aborted = false
+
+  const onAbort = () => {
+    aborted = true
+    for (const id of openPermissions) conn.respond(id, { outcome: { outcome: 'cancelled' } })
+    openPermissions.clear()
+    if (sessionId) conn.notify('session/cancel', { sessionId })
+    // An agent that ignores the cancel does not hold the chat hostage.
+    setTimeout(() => push({ done: true, error: abortError() }), CANCEL_GRACE_MS)
+  }
+  signal?.addEventListener('abort', onAbort, { once: true })
+
+  try {
+    // Continue the conversation's session if this process holds it (or can reload it).
+    let resumed = false
+    const wanted = options.session?.contextId
+    if (wanted && conn.sessions.has(wanted)) {
+      sessionId = wanted
+      resumed = true
+    } else if (wanted && conn.loadSession) {
+      try {
+        await conn.request('session/load', { sessionId: wanted, cwd, mcpServers: [] }, SETUP_TIMEOUT_MS)
+        conn.sessions.add(wanted)
+        sessionId = wanted
+        resumed = true
+      } catch {
+        // Not reloadable: a new session with the recent transcript below.
+      }
+    }
+    if (!sessionId) sessionId = (await newSession(conn, cwd)).id
+    if (aborted || signal?.aborted) throw abortError()
+    // Only when FinoCurve has not selected it here yet: a mode the user switched
+    // to inside the conversation (Hermes Glass: /agent) stays.
+    if (config.mode && conn.appliedModes.get(sessionId) !== config.mode) {
+      await conn.setMode(sessionId, config.mode).catch((error) => {
+        throw new Error(`Could not switch ${expertName} to mode "${config.mode}": ${error instanceof Error ? error.message : error}`)
+      })
+    }
+    yield { type: 'session', contextId: sessionId }
+
+    const turn = resumed ? options.messages.slice(-Math.max(1, options.session?.newMessageCount ?? 1)) : options.messages
+    const { blocks, forwarded } = conn.images ? imageBlocks(turn) : { blocks: [], forwarded: new Set<ChatAttachment>() }
+    const latest = [...turn].reverse().find((message) => message.role === 'user')?.content.trim() ?? ''
+    // A slash command goes as typed: the agent only runs it at the start of the prompt.
+    const text = isSlashCommand(latest) ? latest : buildA2APrompt({
+      expertName,
+      // Images that go as image blocks are not "attachments that could not be forwarded".
+      messages: turn.map((message) => message.attachments
+        ? { ...message, attachments: message.attachments.filter((file) => !forwarded.has(file)) }
+        : message),
+      groupChat: options.groupChat,
+      resumed,
+    })
+
+    const translator = new AcpUpdateTranslator()
+    conn.onUpdate(sessionId, (update) => {
+      for (const chunk of translator.translate(update)) push({ chunk })
+    })
+    conn.onPermission(sessionId, (id, params) => {
+      const options = (Array.isArray(params.options) ? params.options : [])
+        .map(asObject)
+        .map((o) => ({ optionId: str(o.optionId), kind: str(o.kind) }))
+        .filter((o) => o.optionId)
+      const choice = choosePermission(options, config.permissions)
+      if (choice === 'cancel') {
+        conn.respond(id, { outcome: { outcome: 'cancelled' } })
+      } else if (choice) {
+        conn.respond(id, { outcome: { outcome: 'selected', optionId: choice.optionId } })
+      } else {
+        openPermissions.add(id)
+        const title = str(asObject(params.toolCall).title).trim()
+        push({ chunk: {
+          type: 'answer',
+          content: `${translator.hasText ? '\n\n' : ''}> ⏸ ${expertName} is waiting for approval${title ? `: ${title}` : ''}. ` +
+            "Approve it in the agent's own app (Hermes Glass: the widget), or set this expert's tool permissions " +
+            'to allow or deny. This reply continues once it is answered.\n\n',
+        } })
+      }
+    })
+
+    const prompt = [{ type: 'text', text }, ...blocks]
+    conn.request('session/prompt', { sessionId, prompt }).then(
+      (result) => push({ done: true, result }),
+      (error) => push({ done: true, error }),
+    )
+
+    for (;;) {
+      if (!queue.length) await new Promise<void>((resolve) => { wake = resolve })
+      const item = queue.shift()!
+      if ('chunk' in item) {
+        yield item.chunk
+        continue
+      }
+      if (aborted) throw abortError()
+      if (item.error) throw signInHint(item.error)
+      const stopReason = str(asObject(item.result).stopReason) || 'end_turn'
+      if (stopReason === 'refusal') throw new Error(`${expertName} refused to continue.`)
+      if (stopReason === 'cancelled') return
+      if (stopReason === 'max_tokens') yield { type: 'reasoning', content: `${expertName} stopped at its output limit.\n` }
+      if (stopReason === 'max_turn_requests') yield { type: 'reasoning', content: `${expertName} stopped at its step limit for one turn.\n` }
+      if (!translator.hasText) throw new Error(`${expertName} finished without a text reply.`)
+      return
+    }
+  } finally {
+    signal?.removeEventListener('abort', onAbort)
+    if (sessionId) {
+      conn.onUpdate(sessionId, null)
+      conn.onPermission(sessionId, null)
+    }
+    // Requests left for another app to answer are withdrawn with the turn.
+    for (const id of openPermissions) conn.respond(id, { outcome: { outcome: 'cancelled' } })
+    conn.busy -= 1
+    conn.lastUsed = Date.now()
+  }
+}

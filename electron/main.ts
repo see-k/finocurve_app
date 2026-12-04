@@ -14,6 +14,7 @@ import { registerMCPHandlers } from './mcpHandlers'
 import { registerCoreDataHandlers } from './coreDataHandlers'
 import { closeCoreDataDb } from './coreDataDb'
 import { stopMCPServers } from './mcpServer'
+import { shutdownAcpAgents } from '../src/ai/local/acpAgentChat'
 import { setMainWindow } from './mainWindow'
 import {
   fetchEnterprisePath,
@@ -238,6 +239,7 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   stopMCPServers().catch(() => {})
+  shutdownAcpAgents()
   closeCoreDataDb()
 })
 

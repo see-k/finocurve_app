@@ -26,6 +26,8 @@ import { extractTextFromDocument } from './documentParser'
 import { createFinocurveTools, type FinocurveToolContext } from './tools'
 import { parseSlackBotConfig, streamSlackBotChat } from '../slackBotChat'
 import { parseA2AAgentConfig, streamA2AAgentChat } from '../a2aAgentChat'
+import { parseAcpAgentConfig } from '../acpConfig'
+import { streamAcpAgentChat } from './acpAgentChat'
 
 /** Detect AbortError-like errors regardless of provider/runtime. */
 function isAbortError(err: unknown): boolean {
@@ -672,6 +674,21 @@ export class LocalAIService implements AIService {
       }
       yield* streamA2AAgentChat({
         config: a2aConfig,
+        expertName: context.agentPersona.name,
+        messages,
+        groupChat: context.groupChat,
+        session: context.a2aSession,
+        signal,
+      })
+      return
+    }
+    if (context.agentPersona?.provider === 'acp') {
+      const acpConfig = parseAcpAgentConfig(context.agentPersona)
+      if (!acpConfig) {
+        throw new Error('This ACP expert is missing the command that starts it. Open the expert profile and complete Model assignment.')
+      }
+      yield* streamAcpAgentChat({
+        config: acpConfig,
         expertName: context.agentPersona.name,
         messages,
         groupChat: context.groupChat,

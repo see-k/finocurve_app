@@ -20,6 +20,7 @@ import {
   ShieldCheck,
   Sparkles,
   Tag,
+  TerminalSquare,
   Trash2,
   Wrench,
   X,
@@ -41,6 +42,7 @@ import {
   type ExpertToolCategory,
 } from '../../../ai/toolCatalog'
 import { compressImageForProfile } from '../../../utils/profilePicture'
+import { ACP_COMMAND_EXAMPLES, type AcpPermissionPolicy } from '../../../ai/acpConfig'
 import { useEnterpriseMode } from '../../../hooks/useEnterpriseMode'
 import AgentPrivateFiles from './AgentPrivateFiles'
 import '../SettingsSubScreen.css'
@@ -53,9 +55,18 @@ type A2AAgentOption = { id: string; name: string; description?: string }
 /** Hermes Glass serves its A2A gateway here by default. */
 const DEFAULT_A2A_URL = 'http://127.0.0.1:47821'
 
-function providerName(provider: AIConfigFromMain['provider'] | 'slack' | 'a2a'): string {
+/** Hermes Glass's ACP bridge: reaches every agent Hermes Glass routes to. */
+const DEFAULT_ACP_COMMAND = 'hg-server acp'
+
+/** Experts that wrap an agent with its own instructions and tools. */
+function isWrapper(provider: string): boolean {
+  return provider === 'slack' || provider === 'a2a' || provider === 'acp'
+}
+
+function providerName(provider: AIConfigFromMain['provider'] | 'slack' | 'a2a' | 'acp'): string {
   if (provider === 'slack') return 'Slack bot'
   if (provider === 'a2a') return 'A2A agent'
+  if (provider === 'acp') return 'ACP agent'
   if (provider === 'ollama') return 'Ollama'
   if (provider === 'bedrock') return 'AWS Bedrock'
   return 'Azure OpenAI'
@@ -95,6 +106,11 @@ export default function CreateEditAgentScreen() {
   const [a2aToken, setA2aToken] = useState(existing?.a2aToken || '')
   const [a2aAgentId, setA2aAgentId] = useState(existing?.a2aAgentId || '')
   const [a2aAgents, setA2aAgents] = useState<A2AAgentOption[]>([])
+  const [acpCommand, setAcpCommand] = useState(existing?.acpCommand || '')
+  const [acpCwd, setAcpCwd] = useState(existing?.acpCwd || '')
+  const [acpMode, setAcpMode] = useState(existing?.acpMode || '')
+  const [acpPermissions, setAcpPermissions] = useState<AcpPermissionPolicy>(existing?.acpPermissions || 'ask')
+  const [acpModes, setAcpModes] = useState<A2AAgentOption[]>([])
   const [toolAccess, setToolAccess] = useState<NonNullable<Agent['toolAccess']>>(existing?.toolAccess || 'all')
   const [enabledToolNames, setEnabledToolNames] = useState<string[]>(existing?.enabledToolNames || [])
   const [toolLimits, setToolLimits] = useState<Record<string, number>>(existing?.toolLimits || {})
@@ -173,6 +189,11 @@ export default function CreateEditAgentScreen() {
       setA2aToken(existing.a2aToken || '')
       setA2aAgentId(existing.a2aAgentId || '')
       setA2aAgents([])
+      setAcpCommand(existing.acpCommand || '')
+      setAcpCwd(existing.acpCwd || '')
+      setAcpMode(existing.acpMode || '')
+      setAcpPermissions(existing.acpPermissions || 'ask')
+      setAcpModes([])
       setToolAccess(existing.toolAccess || 'all')
       setEnabledToolNames(existing.enabledToolNames || [])
       setToolLimits(existing.toolLimits || {})
@@ -230,6 +251,10 @@ export default function CreateEditAgentScreen() {
       setModel('')
       setToolAccess('none')
       setA2aUrl((value) => value || DEFAULT_A2A_URL)
+    } else if (nextProvider === 'acp') {
+      setModel('')
+      setToolAccess('none')
+      setAcpCommand((value) => value || DEFAULT_ACP_COMMAND)
     } else {
       setModel(
         primaryConfig?.azureDeployment ||
@@ -250,6 +275,11 @@ export default function CreateEditAgentScreen() {
     } else if (provider === 'a2a') {
       if (!a2aUrl.trim()) {
         setConnectionStatus({ ok: false, message: 'Enter the A2A server URL first.' })
+        return
+      }
+    } else if (provider === 'acp') {
+      if (!acpCommand.trim()) {
+        setConnectionStatus({ ok: false, message: 'Enter the command that starts the ACP agent first.' })
         return
       }
     } else if (!model.trim()) {
@@ -276,7 +306,22 @@ export default function CreateEditAgentScreen() {
         a2aUrl: a2aUrl.trim(),
         a2aToken: a2aToken.trim() || undefined,
         a2aAgentId: a2aAgentId.trim() || undefined,
+        acpCommand: acpCommand.trim(),
+        acpCwd: acpCwd.trim() || undefined,
+        acpMode: acpMode.trim() || undefined,
       })
+      if (provider === 'acp') {
+        const modes = result.agents ?? []
+        setAcpModes(modes)
+        const needsChoice = result.ok && !acpMode.trim() && modes.length > 1
+        setConnectionStatus({
+          ok: result.ok,
+          message: result.ok
+            ? `Started ${result.agentName || 'the ACP agent'}.${needsChoice ? ' Choose which agent (mode) this expert talks to.' : ''}`
+            : result.error || 'Could not start this ACP agent.',
+        })
+        return
+      }
       if (result.ok && provider === 'slack' && result.dmChannel && !slackDmChannel.trim()) {
         setSlackDmChannel(result.dmChannel)
       }
@@ -315,6 +360,15 @@ export default function CreateEditAgentScreen() {
       setModel(agent.name)
       // A fresh expert wrapping "Atlas" is most likely called Atlas.
       setName((current) => current.trim() ? current : agent.name)
+    }
+    setConnectionStatus(null)
+  }
+
+  const chooseAcpMode = (mode: A2AAgentOption | undefined) => {
+    setAcpMode(mode?.id || '')
+    if (mode) {
+      setModel(mode.name)
+      setName((current) => current.trim() ? current : mode.name)
     }
     setConnectionStatus(null)
   }
@@ -421,7 +475,7 @@ export default function CreateEditAgentScreen() {
       setError('Expert name is required')
       return
     }
-    if (provider !== 'slack' && provider !== 'a2a' && !systemPrompt.trim()) {
+    if (!isWrapper(provider) && !systemPrompt.trim()) {
       setError('System prompt is required')
       setCollapsedSections((current) => ({ ...current, guidance: false }))
       return
@@ -440,6 +494,12 @@ export default function CreateEditAgentScreen() {
       }
       if (a2aAgents.length > 1 && !a2aAgentId.trim()) {
         setError('Choose which agent on this A2A server the expert talks to')
+        setCollapsedSections((current) => ({ ...current, model: false }))
+        return
+      }
+    } else if (provider === 'acp') {
+      if (!acpCommand.trim()) {
+        setError('ACP experts need the command that starts the agent')
         setCollapsedSections((current) => ({ ...current, model: false }))
         return
       }
@@ -463,13 +523,19 @@ export default function CreateEditAgentScreen() {
           ? `You are ${name.trim()}, a specialist connected from Slack.`
           : provider === 'a2a'
             ? `You are ${name.trim()}, a specialist connected over A2A.`
-            : ''
+            : provider === 'acp'
+              ? `You are ${name.trim()}, a specialist connected over ACP.`
+              : ''
       ),
       image,
       provider: providerOverride,
       model: providerOverride === 'slack'
         ? 'Slack bot'
-        : providerOverride === 'a2a' ? a2aLabel : providerOverride ? model.trim() : undefined,
+        : providerOverride === 'a2a'
+          ? a2aLabel
+          : providerOverride === 'acp'
+            ? acpModes.find((mode) => mode.id === acpMode.trim())?.name || model.trim() || acpMode.trim() || 'ACP agent'
+            : providerOverride ? model.trim() : undefined,
       ollamaBaseUrl: providerOverride === 'ollama' ? ollamaBaseUrl.trim() || undefined : undefined,
       bedrockRegion: providerOverride === 'bedrock' ? bedrockRegion.trim() || undefined : undefined,
       bedrockAccessKeyId: providerOverride === 'bedrock' ? bedrockAccessKeyId.trim() || undefined : undefined,
@@ -482,6 +548,10 @@ export default function CreateEditAgentScreen() {
       a2aUrl: providerOverride === 'a2a' ? a2aUrl.trim() : undefined,
       a2aToken: providerOverride === 'a2a' ? a2aToken.trim() || undefined : undefined,
       a2aAgentId: providerOverride === 'a2a' ? a2aAgentId.trim() || undefined : undefined,
+      acpCommand: providerOverride === 'acp' ? acpCommand.trim() : undefined,
+      acpCwd: providerOverride === 'acp' ? acpCwd.trim() || undefined : undefined,
+      acpMode: providerOverride === 'acp' ? acpMode.trim() || undefined : undefined,
+      acpPermissions: providerOverride === 'acp' ? acpPermissions : undefined,
       toolAccess: remote ? 'none' as const : toolAccess,
       enabledToolNames: remote || toolAccess !== 'selected' ? undefined : enabledToolNames,
       toolLimits: remote || Object.keys(toolLimits).length === 0 ? undefined : toolLimits,
@@ -736,7 +806,9 @@ export default function CreateEditAgentScreen() {
                         ? `Slack bot${slackBotUserId ? ` · ${slackBotUserId}` : ''}`
                         : provider === 'a2a'
                           ? `A2A agent${model || a2aAgentId ? ` · ${model || a2aAgentId}` : ''}`
-                          : `${providerName(provider)} · ${model || 'Model not selected'}`
+                          : provider === 'acp'
+                            ? `ACP agent${model || acpMode ? ` · ${model || acpMode}` : ''}`
+                            : `${providerName(provider)} · ${model || 'Model not selected'}`
                     : 'Choose the intelligence behind this expert.'}</small>
                 </span>
               </div>
@@ -798,6 +870,14 @@ export default function CreateEditAgentScreen() {
                 >
                   <Network size={20} />
                   <span><strong>A2A agent</strong><small>Hermes Glass or any A2A server</small></span>
+                </button>
+                <button
+                  type="button"
+                  className={`agent-provider-card ${provider === 'acp' ? 'agent-provider-card--active' : ''}`}
+                  onClick={() => selectProvider('acp')}
+                >
+                  <TerminalSquare size={20} />
+                  <span><strong>ACP agent</strong><small>Hermes Glass, Claude Code, Gemini…</small></span>
                 </button>
               </div>
 
@@ -919,6 +999,87 @@ export default function CreateEditAgentScreen() {
                       onClick={() => void handleTestModel()}
                       isLoading={testing}
                       disabled={!a2aUrl.trim()}
+                      width="auto"
+                    />
+                  </div>
+                  {connectionStatus && (
+                    <div className={`agent-model-status ${connectionStatus.ok ? 'agent-model-status--success' : 'agent-model-status--error'}`}>
+                      {connectionStatus.ok ? <CheckCircle2 size={14} /> : <AlertCircle size={14} />}
+                      <span>{connectionStatus.message}</span>
+                    </div>
+                  )}
+                </div>
+              ) : provider === 'acp' ? (
+                <div className="agent-model-controls">
+                  <p className="agent-model-note">
+                    FinoCurve starts this agent on your Mac and talks to it over the Agent Client Protocol,
+                    streaming its reply, thinking, and tool activity into the same 1:1 or group conversation.
+                    For Hermes Glass, use <code>hg-server acp</code> (or the app binary with <code>acp</code>), then
+                    test to pick one of its agents, such as Claude Code.
+                  </p>
+                  <div className="agent-model-credentials">
+                    <div>
+                      <label>Command</label>
+                      <GlassTextField
+                        value={acpCommand}
+                        onChange={(value) => { setAcpCommand(value); setAcpModes([]); setConnectionStatus(null) }}
+                        placeholder={`e.g. ${ACP_COMMAND_EXAMPLES.join(' · ')}`}
+                      />
+                    </div>
+                    <div>
+                      <label>Working folder</label>
+                      <GlassTextField
+                        value={acpCwd}
+                        onChange={(value) => { setAcpCwd(value); setConnectionStatus(null) }}
+                        placeholder="~ (home folder) · e.g. ~/code/app"
+                      />
+                    </div>
+                    <div>
+                      <label>Agent (mode)</label>
+                      {acpModes.length > 0 ? (
+                        <select
+                          className="ai-config-select"
+                          value={acpMode}
+                          onChange={(event) => chooseAcpMode(acpModes.find((mode) => mode.id === event.target.value))}
+                        >
+                          <option value="">The agent's default</option>
+                          {acpMode && !acpModes.some((mode) => mode.id === acpMode) && (
+                            <option value={acpMode}>{acpMode} (not listed)</option>
+                          )}
+                          {acpModes.map((mode) => (
+                            <option key={mode.id} value={mode.id} title={mode.description}>
+                              {mode.name === mode.id ? mode.name : `${mode.name} · ${mode.id}`}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <GlassTextField
+                          value={acpMode}
+                          onChange={(value) => { setAcpMode(value); setConnectionStatus(null) }}
+                          placeholder="e.g. hosted:claude · test to list"
+                        />
+                      )}
+                    </div>
+                    <div>
+                      <label>Tool permissions</label>
+                      <select
+                        className="ai-config-select"
+                        value={acpPermissions}
+                        onChange={(event) => setAcpPermissions(event.target.value as AcpPermissionPolicy)}
+                      >
+                        <option value="ask">Ask in the agent's own app (Hermes Glass widget)</option>
+                        <option value="allow">Allow every tool call</option>
+                        <option value="deny">Deny every tool call</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div className="agent-model-actions">
+                    <GlassButton
+                      text={testing ? 'Starting…' : 'Test and list agents'}
+                      icon={<RefreshCw size={14} />}
+                      onClick={() => void handleTestModel()}
+                      isLoading={testing}
+                      disabled={!acpCommand.trim()}
                       width="auto"
                     />
                   </div>
@@ -1072,11 +1233,11 @@ export default function CreateEditAgentScreen() {
                     ? systemPrompt.trim()
                       ? 'Expert instructions configured'
                       // handleSave supplies a default prompt for Slack and A2A experts, so empty is valid there.
-                      : provider === 'slack' || provider === 'a2a' ? 'Using the default description' : 'No guidance configured · Required'
+                      : isWrapper(provider) ? 'Using the default description' : 'No guidance configured · Required'
                     : provider === 'slack'
                       ? 'Describes this expert for FinoCurve routing and group chats. The Slack bot keeps its own instructions, so this text is not sent to Slack.'
-                      : provider === 'a2a'
-                        ? 'Describes this expert for FinoCurve routing and group chats. The A2A agent keeps its own instructions, so this text is not sent to it.'
+                      : provider === 'a2a' || provider === 'acp'
+                        ? `Describes this expert for FinoCurve routing and group chats. The ${provider === 'acp' ? 'ACP' : 'A2A'} agent keeps its own instructions, so this text is not sent to it.`
                       : "Define this expert's point of view, communication style, boundaries, and working method."}</small>
                 </span>
               </div>
@@ -1091,8 +1252,8 @@ export default function CreateEditAgentScreen() {
 
                   <div className="agent-guidance-section__tip">
                     <ShieldCheck size={14} />
-                    <span>{provider === 'slack' || provider === 'a2a'
-                      ? `Used to route work to this expert inside FinoCurve. The wrapped ${provider === 'slack' ? 'Slack bot' : 'A2A agent'} answers with its own configured instructions.`
+                    <span>{isWrapper(provider)
+                      ? `Used to route work to this expert inside FinoCurve. The wrapped ${provider === 'slack' ? 'Slack bot' : provider === 'acp' ? 'ACP agent' : 'A2A agent'} answers with its own configured instructions.`
                       : "Strong profiles state the expert's scope, evidence standards, response format, and when to acknowledge uncertainty."}</span>
                   </div>
                 </div>
@@ -1107,17 +1268,17 @@ export default function CreateEditAgentScreen() {
                   <small>
                     {provider === 'slack'
                       ? 'Slack-wrapped experts use the bot’s own tools in Slack. FinoCurve tools stay off so this expert stays a faithful wrapper.'
-                      : provider === 'a2a'
-                        ? 'A2A experts use the remote agent’s own tools. FinoCurve tools stay off so this expert stays a faithful wrapper.'
+                      : provider === 'a2a' || provider === 'acp'
+                        ? `${provider === 'acp' ? 'ACP' : 'A2A'} experts use the agent’s own tools. FinoCurve tools stay off so this expert stays a faithful wrapper.`
                       : 'Give this expert only the capabilities needed for their role. Fewer tools usually means faster, more focused decisions.'}
                   </small>
                 </span>
                 <span className="agent-tools-section__count">
-                  {provider === 'slack' ? 'Slack bot' : provider === 'a2a' ? 'A2A agent' : `${enabledToolCount} of ${availableTools.length}`}
+                  {provider === 'slack' ? 'Slack bot' : provider === 'a2a' ? 'A2A agent' : provider === 'acp' ? 'ACP agent' : `${enabledToolCount} of ${availableTools.length}`}
                 </span>
               </div>
 
-              {provider !== 'slack' && provider !== 'a2a' && (
+              {!isWrapper(provider) && (
               <>
               <div className="agent-tool-policy" role="radiogroup" aria-label="Tool access policy">
                 <button

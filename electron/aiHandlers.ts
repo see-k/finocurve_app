@@ -23,6 +23,8 @@ import { HumanMessage, SystemMessage } from '@langchain/core/messages'
 import type { DocumentRef, PortfolioContext, ChatMessage, ChatContext, DocumentInsight } from '../src/ai/types'
 import { testSlackBotConnection } from '../src/ai/slackBotChat'
 import { testA2AAgentConnection } from '../src/ai/a2aAgentChat'
+import { parseAcpAgentConfig } from '../src/ai/acpConfig'
+import { listAcpCommands, testAcpAgentConnection } from '../src/ai/local/acpAgentChat'
 import {
   generateBrandedCustomReportPdf,
   safeReportFileSlug,
@@ -415,7 +417,7 @@ export function registerAIHandlers(): void {
   }
 
   async function getAgentService(persona: NonNullable<ChatContext['agentPersona']>): Promise<LocalAIService> {
-    if (!persona.provider || persona.provider === 'slack' || persona.provider === 'a2a') return getService()
+    if (!persona.provider || persona.provider === 'slack' || persona.provider === 'a2a' || persona.provider === 'acp') return getService()
 
     const stored = await loadAIConfig()
     const providerDefaults: Record<NonNullable<typeof persona.provider>, string> = {
@@ -482,7 +484,7 @@ export function registerAIHandlers(): void {
   })
 
   async function testConnection(config: {
-    provider: StoredAIConfig['provider'] | 'slack' | 'a2a'
+    provider: StoredAIConfig['provider'] | 'slack' | 'a2a' | 'acp'
     model?: string
     ollamaBaseUrl?: string
     bedrockRegion?: string
@@ -497,6 +499,9 @@ export function registerAIHandlers(): void {
     a2aUrl?: string
     a2aToken?: string
     a2aAgentId?: string
+    acpCommand?: string
+    acpCwd?: string
+    acpMode?: string
   }): Promise<{
     ok: boolean
     error?: string
@@ -552,6 +557,11 @@ export function registerAIHandlers(): void {
           dmChannel: config.slackDmChannel,
         })
       }
+      if (provider === 'acp') {
+        const acp = parseAcpAgentConfig({ acpCommand: config.acpCommand, acpCwd: config.acpCwd, acpMode: config.acpMode })
+        if (!acp) return { ok: false, error: 'Enter the command that starts the ACP agent.' }
+        return testAcpAgentConnection(acp)
+      }
       if (provider === 'a2a') {
         return testA2AAgentConnection({
           url: config.a2aUrl || '',
@@ -592,10 +602,23 @@ export function registerAIHandlers(): void {
     })
   })
 
+  ipcMain.handle('ai-acp-commands', async (
+    _event,
+    payload: { acpCommand?: string; acpCwd?: string; acpMode?: string },
+  ) => {
+    const config = parseAcpAgentConfig(payload)
+    if (!config) return { ok: false, commands: [], error: 'The expert has no ACP command.' }
+    try {
+      return { ok: true, commands: await listAcpCommands(config) }
+    } catch (error) {
+      return { ok: false, commands: [], error: error instanceof Error ? error.message : String(error) }
+    }
+  })
+
   ipcMain.handle('ai-test-connection', async (
     _event,
     payload: {
-      provider: StoredAIConfig['provider'] | 'slack' | 'a2a'
+      provider: StoredAIConfig['provider'] | 'slack' | 'a2a' | 'acp'
       model?: string
       ollamaBaseUrl?: string
       bedrockRegion?: string
@@ -610,6 +633,9 @@ export function registerAIHandlers(): void {
       a2aUrl?: string
       a2aToken?: string
       a2aAgentId?: string
+      acpCommand?: string
+      acpCwd?: string
+      acpMode?: string
     }
   ) => {
     const existing = await loadAIConfig()

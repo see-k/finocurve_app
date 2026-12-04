@@ -16,7 +16,8 @@ import { runGroupTurn } from '../../ai/GroupChatOrchestrator'
 import { toChatAgentPersona } from '../../ai/agentPersona'
 import { a2aSessionRef, resumeA2ASession } from '../../ai/a2aSession'
 import type { Agent } from '../../types/Agent'
-import { isAgentActive } from '../../types/Agent'
+import { isAcpAgent, isAgentActive } from '../../types/Agent'
+import { findCommandDraft, matchCommands, type AcpCommand } from '../../ai/acpConfig'
 import type { Conversation, ConversationMessage } from '../../types/Conversation'
 import type { ChatAttachment } from '../../ai/types'
 import { aggregateAssetValueProvenance, toFinancialAuditContext } from '../../lib/financialProvenance'
@@ -84,6 +85,10 @@ export default function ChatsScreen() {
   })
   const [mentionDraft, setMentionDraft] = useState<MentionDraft | null>(null)
   const [activeMentionIndex, setActiveMentionIndex] = useState(0)
+  /** Slash commands of the ACP expert in a one-to-one chat. */
+  const [acpCommands, setAcpCommands] = useState<AcpCommand[]>([])
+  const [commandDraft, setCommandDraft] = useState<{ query: string } | null>(null)
+  const [activeCommandIndex, setActiveCommandIndex] = useState(0)
   const streamingAgentIdRef = useRef<string | null>(null)
   const abortRef = useRef<AbortController | null>(null)
   const stoppedRef = useRef(false)
@@ -165,6 +170,8 @@ export default function ChatsScreen() {
       ? (agent.slackBotUserId || 'Slack bot')
       : agent.provider === 'a2a'
         ? (agent.model || agent.a2aAgentId || 'A2A agent')
+        : agent.provider === 'acp'
+          ? (agent.model || agent.acpMode || 'ACP agent')
         : (agent.model || agentProviderPresentation.primaryModel)
     const providerLabel = getModelProviderLabel(provider, model)
     return (
@@ -301,6 +308,29 @@ export default function ChatsScreen() {
         .map((id) => agentById.get(id))
         .filter((agent): agent is Agent => !!agent && isAgentActive(agent))
     : []
+  const acpExpert = selectedParticipants.length === 1 && isAcpAgent(selectedParticipants[0]!)
+    ? selectedParticipants[0]!
+    : null
+  const commandSuggestions = commandDraft && acpExpert ? matchCommands(acpCommands, commandDraft.query) : []
+
+  // The agent's commands, fetched again after each reply (an agent may only
+  // report its own once it has run).
+  useEffect(() => {
+    if (!acpExpert || loading || !window.electronAPI?.aiAcpCommands) {
+      if (!acpExpert) setAcpCommands([])
+      return
+    }
+    let current = true
+    window.electronAPI.aiAcpCommands({
+      acpCommand: acpExpert.acpCommand,
+      acpCwd: acpExpert.acpCwd,
+      acpMode: acpExpert.acpMode,
+    }).then((result) => {
+      if (current) setAcpCommands(result.commands ?? [])
+    }).catch(() => undefined)
+    return () => { current = false }
+  }, [acpExpert?.id, acpExpert?.acpCommand, acpExpert?.acpCwd, acpExpert?.acpMode, loading])
+
   const retentionRiskAgents = agentsRequiringProviderDataShare(
     selectedParticipants,
     agentProviderPresentation.primaryProvider,
@@ -573,9 +603,46 @@ export default function ChatsScreen() {
   const updateMentionDraft = (value: string, caret: number) => {
     setMentionDraft(findMentionDraft(value, caret))
     setActiveMentionIndex(0)
+    setCommandDraft(findCommandDraft(value, caret))
+    setActiveCommandIndex(0)
+  }
+
+  const selectCommand = (name: string) => {
+    const textarea = composerRef.current
+    const currentInput = textarea?.value ?? input
+    const caret = textarea?.selectionStart ?? currentInput.length
+    const nextInput = `/${name} ${currentInput.slice(caret).trimStart()}`
+    pendingCaretRef.current = name.length + 2
+    setInput(nextInput)
+    setCommandDraft(null)
+    setActiveCommandIndex(0)
   }
 
   const handleComposerKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (commandDraft && commandSuggestions.length > 0) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault()
+        setActiveCommandIndex((current) => (current + 1) % commandSuggestions.length)
+        return
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault()
+        setActiveCommandIndex((current) => (current - 1 + commandSuggestions.length) % commandSuggestions.length)
+        return
+      }
+      const active = commandSuggestions[activeCommandIndex]
+      // Enter on a fully typed command sends it; otherwise it completes the name.
+      if (active && (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey && commandDraft.query !== active.name))) {
+        event.preventDefault()
+        selectCommand(active.name)
+        return
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        setCommandDraft(null)
+        return
+      }
+    }
     if (mentionDraft && mentionSuggestions.length > 0) {
       if (event.key === 'ArrowDown') {
         event.preventDefault()
@@ -769,6 +836,12 @@ export default function ChatsScreen() {
             activeMentionIndex={activeMentionIndex}
             onMentionHover={setActiveMentionIndex}
             onMentionSelect={selectMention}
+            commandDraft={acpExpert ? commandDraft : null}
+            commandSuggestions={commandSuggestions}
+            commandsAvailable={!!acpExpert && acpCommands.length > 0}
+            activeCommandIndex={activeCommandIndex}
+            onCommandHover={setActiveCommandIndex}
+            onCommandSelect={selectCommand}
             composerRef={composerRef}
             composerHighlightRef={composerHighlightRef}
             fileInputRef={fileInputRef}
