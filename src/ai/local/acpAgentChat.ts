@@ -5,10 +5,11 @@
  *
  * - One process per command and working folder, kept warm between turns and
  *   handed back after a while idle. Each FinoCurve conversation is an ACP
- *   session in it; its id is stored on the expert's reply (like an A2A
- *   context id) so the next turn continues it. A session the process no
- *   longer holds is reloaded when the agent can (`session/load`), or started
- *   again with the recent transcript.
+ *   session in it; a reference to it is stored on the expert's reply (like an
+ *   A2A context id) so the next turn continues it. The reference names the
+ *   process it came from, since a restarted agent may hand out the same ids
+ *   again. A session from an earlier process is reloaded when the agent can
+ *   (`session/load`), or started again with the recent transcript.
  * - `session/update` notifications stream back as chat chunks: message and
  *   thought chunks, tool calls (start and end), and plans.
  * - `session/request_permission` is answered by the expert's policy: allow,
@@ -21,11 +22,14 @@
  *
  * FinoCurve offers the agent no file system or terminal: the agent uses its own.
  */
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import type { ChildProcessWithoutNullStreams } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { createInterface } from 'node:readline'
+// Runs Windows command shims (npx.cmd and the like) safely; plain spawn elsewhere.
+import crossSpawn from 'cross-spawn'
 import { buildA2APrompt } from '../a2aAgentChat'
 import { isSlashCommand, splitCommand, type AcpAgentConfig, type AcpCommand } from '../acpConfig'
 import type { ChatAttachment, ChatContext, ChatMessage, ChatStreamChunk } from '../types'
@@ -93,10 +97,10 @@ export function childPath(): string {
   }).join(delimiter)
 }
 
-/** The agent's working folder: the configured one (with `~/`), else home. */
+/** The agent's working folder: the configured one (`~` is home), else home. */
 export function resolveCwd(cwd: string | undefined): string {
   const value = cwd?.trim() || ''
-  const resolved = !value ? homedir() : value.startsWith('~/') ? join(homedir(), value.slice(2)) : value
+  const resolved = !value ? homedir() : /^~(?=$|[\\/])/.test(value) ? join(homedir(), value.slice(1)) : value
   if (!existsSync(resolved)) throw new Error(`The working folder ${resolved} does not exist.`)
   return resolved
 }
@@ -105,6 +109,17 @@ class RpcError extends Error {
   constructor(readonly code: number, message: string) {
     super(message)
   }
+}
+
+/** What FinoCurve stores for a session: the process it lives in, and its id there. */
+export function acpSessionRef(generation: string, sessionId: string): string {
+  return `acp:${generation}:${sessionId}`
+}
+
+/** A stored session reference; one from before references named their process has no generation. */
+export function parseAcpSessionRef(ref: string): { generation: string; sessionId: string } {
+  const match = /^acp:([0-9a-f-]{36}):([\s\S]+)$/.exec(ref)
+  return match ? { generation: match[1]!, sessionId: match[2]! } : { generation: '', sessionId: ref }
 }
 
 /** One running agent process and the JSON-RPC conversation with it. */
@@ -116,7 +131,11 @@ export class AcpConnection {
   private readonly permissionListeners = new Map<string, (id: unknown, params: Json) => void>()
   private readonly stderr: string[] = []
   private deathReason = ''
+  /** Identifies this process: session references from another one are not its sessions. */
+  readonly generation = randomUUID()
   readonly sessions = new Set<string>()
+  /** Sessions given up while a prompt may still run in them; never continued. */
+  readonly abandoned = new Set<string>()
   /** The slash commands each session was last offered, most recent last. */
   readonly commands = new Map<string, AcpCommand[]>()
   /** The mode FinoCurve last selected in each session. */
@@ -139,11 +158,11 @@ export class AcpConnection {
     const env: NodeJS.ProcessEnv = { ...process.env, PATH: childPath() }
     // ELECTRON_RUN_AS_NODE and friends must not leak into a Node-based agent.
     delete env.ELECTRON_RUN_AS_NODE
-    this.child = spawn(program!.startsWith('~/') ? join(homedir(), program!.slice(2)) : program!, args, {
+    this.child = crossSpawn(program!.startsWith('~/') ? join(homedir(), program!.slice(2)) : program!, args, {
       cwd,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
-    })
+    }) as ChildProcessWithoutNullStreams
     this.child.on('error', (error: NodeJS.ErrnoException) => {
       this.die(error.code === 'ENOENT'
         ? `Could not start ${program}: it was not found. Enter its full path (for Hermes Glass, e.g. /path/to/hg-server acp).`
@@ -203,9 +222,10 @@ export class AcpConnection {
     this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
   }
 
-  request(method: string, params: Json, timeoutMs?: number): Promise<unknown> {
+  request(method: string, params: Json, timeoutMs?: number, onSent?: (id: number) => void): Promise<unknown> {
     if (!this.alive) return Promise.reject(new Error(this.deathReason || 'The ACP agent is not running.'))
     const id = this.nextId++
+    onSent?.(id)
     return new Promise((resolve, reject) => {
       const timer = timeoutMs
         ? setTimeout(() => {
@@ -219,6 +239,21 @@ export class AcpConnection {
       })
       this.send({ id, method, params })
     })
+  }
+
+  /** Gives up on a request: it is settled with `error`, and a late answer is ignored. */
+  settle(id: number, error: Error): void {
+    const waiter = this.pending.get(id)
+    this.pending.delete(id)
+    waiter?.reject(error)
+  }
+
+  /** A session whose prompt may still be running: no later turn may continue it. */
+  abandon(sessionId: string): void {
+    this.sessions.delete(sessionId)
+    this.abandoned.add(sessionId)
+    this.commands.delete(sessionId)
+    this.appliedModes.delete(sessionId)
   }
 
   notify(method: string, params: Json): void {
@@ -442,9 +477,12 @@ export function parseAcpCommands(list: unknown): AcpCommand[] {
  * mode may have been switched inside it. Otherwise the configured mode's: from
  * a session already open in that mode, else from a fresh one.
  */
-export async function listAcpCommands(config: AcpAgentConfig, sessionId?: string): Promise<AcpCommand[]> {
+export async function listAcpCommands(config: AcpAgentConfig, sessionRef?: string): Promise<AcpCommand[]> {
   const { conn, cwd } = await acpConnection(config)
   try {
+    const ref = sessionRef ? parseAcpSessionRef(sessionRef) : null
+    // A session from another process is not the one with that id here.
+    const sessionId = ref && ref.generation === conn.generation ? ref.sessionId : undefined
     return await commandsOf(conn, cwd, config.mode ?? '', sessionId)
   } finally {
     releaseAcpConnection(conn)
@@ -543,10 +581,18 @@ export class AcpUpdateTranslator {
   }
 }
 
-/** The latest user message's images, as ACP image blocks. */
-function imageBlocks(messages: ChatMessage[]): { blocks: Json[]; forwarded: Set<ChatAttachment> } {
-  const latest = [...messages].reverse().find((message) => message.role === 'user')
-  const images = (latest?.attachments ?? []).filter((file) => file.mimeType.startsWith('image/'))
+/**
+ * Images as ACP image blocks. In a continued session, those of every user
+ * message the agent has not seen; in a new one, those of the latest user
+ * message with any. Either way a request-only prompt appended after another
+ * expert's answer (group chats) does not hide the user's own images.
+ */
+export function imageBlocks(messages: ChatMessage[], resumed: boolean): { blocks: Json[]; forwarded: Set<ChatAttachment> } {
+  const imagesOf = (message: ChatMessage) =>
+    message.role === 'user' ? (message.attachments ?? []).filter((file) => file.mimeType.startsWith('image/')) : []
+  const images = resumed
+    ? messages.flatMap(imagesOf)
+    : [...messages].reverse().map(imagesOf).find((list) => list.length > 0) ?? []
   return {
     blocks: images.map((file) => ({ type: 'image', mimeType: file.mimeType, data: file.dataBase64 })),
     forwarded: new Set(images),
@@ -597,6 +643,8 @@ export async function* streamAcpAgentChat(options: AcpStreamOptions): AsyncGener
   }
   const openPermissions = new Set<unknown>()
   let sessionId = ''
+  let promptId: number | undefined
+  let graceTimer: ReturnType<typeof setTimeout> | null = null
   let aborted = false
 
   const onAbort = () => {
@@ -605,8 +653,14 @@ export async function* streamAcpAgentChat(options: AcpStreamOptions): AsyncGener
     for (const id of openPermissions) conn.respond(id, { outcome: { outcome: 'cancelled' } })
     openPermissions.clear()
     if (sessionId) conn.notify('session/cancel', { sessionId })
-    // An agent that ignores the cancel does not hold the chat hostage.
-    setTimeout(() => push({ done: true, error: abortError() }), CANCEL_GRACE_MS)
+    // An agent that ignores the cancel does not hold the chat hostage. Its
+    // prompt may still be running, so the session is given up: a later turn
+    // starts another instead of getting this one's updates or prompting it twice.
+    graceTimer = setTimeout(() => {
+      if (sessionId) conn.abandon(sessionId)
+      if (promptId !== undefined) conn.settle(promptId, abortError())
+      push({ done: true, error: abortError() })
+    }, CANCEL_GRACE_MS)
   }
   signal?.addEventListener('abort', onAbort, { once: true })
   if (signal?.aborted) onAbort()
@@ -614,11 +668,14 @@ export async function* streamAcpAgentChat(options: AcpStreamOptions): AsyncGener
   try {
     // Continue the conversation's session if this process holds it (or can reload it).
     let resumed = false
-    const wanted = options.session?.contextId
-    if (wanted && conn.sessions.has(wanted)) {
-      sessionId = wanted
+    const saved = options.session?.contextId ? parseAcpSessionRef(options.session.contextId) : null
+    const wanted = saved?.sessionId
+    if (saved && saved.generation === conn.generation && conn.sessions.has(saved.sessionId)) {
+      sessionId = saved.sessionId
       resumed = true
-    } else if (wanted && conn.loadSession) {
+    } else if (wanted && conn.loadSession && !conn.sessions.has(wanted) && !conn.abandoned.has(wanted)) {
+      // From an earlier process: reload it by id, unless this process already
+      // uses that id for another conversation.
       try {
         await untilStopped(conn.request('session/load', { sessionId: wanted, cwd, mcpServers: [] }, SETUP_TIMEOUT_MS))
         conn.sessions.add(wanted)
@@ -639,10 +696,10 @@ export async function* streamAcpAgentChat(options: AcpStreamOptions): AsyncGener
         throw new Error(`Could not switch ${expertName} to mode "${config.mode}": ${error instanceof Error ? error.message : error}`)
       })
     }
-    yield { type: 'session', contextId: sessionId }
+    yield { type: 'session', contextId: acpSessionRef(conn.generation, sessionId) }
 
     const turn = resumed ? options.messages.slice(-Math.max(1, options.session?.newMessageCount ?? 1)) : options.messages
-    const { blocks, forwarded } = conn.images ? imageBlocks(turn) : { blocks: [], forwarded: new Set<ChatAttachment>() }
+    const { blocks, forwarded } = conn.images ? imageBlocks(turn, resumed) : { blocks: [], forwarded: new Set<ChatAttachment>() }
     const latest = [...turn].reverse().find((message) => message.role === 'user')?.content.trim() ?? ''
     // A slash command goes as typed: the agent only runs it at the start of the prompt.
     const text = isSlashCommand(latest) ? latest : buildA2APrompt({
@@ -687,7 +744,7 @@ export async function* streamAcpAgentChat(options: AcpStreamOptions): AsyncGener
     })
 
     const prompt = [{ type: 'text', text }, ...blocks]
-    conn.request('session/prompt', { sessionId, prompt }).then(
+    conn.request('session/prompt', { sessionId, prompt }, undefined, (id) => { promptId = id }).then(
       (result) => push({ done: true, result }),
       (error) => push({ done: true, error }),
     )
@@ -710,6 +767,7 @@ export async function* streamAcpAgentChat(options: AcpStreamOptions): AsyncGener
       return
     }
   } finally {
+    if (graceTimer) clearTimeout(graceTimer)
     signal?.removeEventListener('abort', onAbort)
     if (sessionId) {
       conn.onUpdate(sessionId, null)

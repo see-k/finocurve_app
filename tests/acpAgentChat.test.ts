@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, it } from 'vitest'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import {
   findCommandDraft,
@@ -10,7 +11,10 @@ import {
 } from '../src/ai/acpConfig'
 import {
   choosePermission,
+  imageBlocks,
   listAcpCommands,
+  parseAcpSessionRef,
+  resolveCwd,
   parseAcpCommands,
   planText,
   shutdownAcpAgents,
@@ -69,6 +73,33 @@ describe('ACP config', () => {
     expect(choosePermission([options[1]!], 'allow')).toBe('cancel')
   })
 
+  it('resolves ~ as the home folder', () => {
+    expect(resolveCwd('~')).toBe(homedir())
+    expect(resolveCwd(' ~/ ').replace(/\/$/, '')).toBe(homedir())
+    expect(resolveCwd('')).toBe(homedir())
+  })
+
+  it('reads session references with and without a process', () => {
+    const generation = '0b6c1f8e-2f4a-4c1d-9a7e-1234567890ab'
+    expect(parseAcpSessionRef(`acp:${generation}:s1:x`)).toEqual({ generation, sessionId: 's1:x' })
+    expect(parseAcpSessionRef('s1')).toEqual({ generation: '', sessionId: 's1' })
+  })
+
+  it("forwards the user's images past a group chat's request-only prompt", () => {
+    const image = { name: 'a.png', mimeType: 'image/png', dataBase64: 'AAAA' } as never
+    const older = { name: 'b.png', mimeType: 'image/png', dataBase64: 'BBBB' } as never
+    const messages = [
+      { role: 'user' as const, content: 'old', attachments: [older] },
+      { role: 'assistant' as const, content: 'hi' },
+      { role: 'user' as const, content: 'look', attachments: [image] },
+      { role: 'assistant' as const, content: '[Bea]: nice' },
+      { role: 'user' as const, content: 'Continue the discussion naturally.' },
+    ]
+    expect(imageBlocks(messages, false).blocks).toEqual([{ type: 'image', mimeType: 'image/png', data: 'AAAA' }])
+    expect(imageBlocks(messages.slice(2), true).blocks.length).toBe(1)
+    expect(imageBlocks(messages, true).blocks.length).toBe(2)
+  })
+
   it('renders plans as checklists', () => {
     expect(planText([{ content: 'a', status: 'completed' }, { content: 'b', status: 'in_progress' }, { content: 'c' }]))
       .toBe('☑ a\n◐ b\n☐ c')
@@ -94,7 +125,7 @@ describe('streamAcpAgentChat', () => {
   it('streams a reply, selects the mode and continues the session', async () => {
     const first = await collect({ config: config({ mode: 'hosted:claude' }) })
     const session = first.find((c) => c.type === 'session') as { contextId: string }
-    expect(session.contextId).toMatch(/^s\d+$/)
+    expect(session.contextId).toMatch(/^acp:[0-9a-f-]{36}:s\d+$/)
     expect(answer(first)).toMatch(/^turn 1 mode hosted:claude images 0 setModes 1 \| \d+$/)
     expect(first).toContainEqual({ type: 'reasoning', content: 'thinking' })
     expect(first).toContainEqual({ type: 'reasoning', content: 'Plan:\n☑ look\n☐ answer\n' })
@@ -106,6 +137,23 @@ describe('streamAcpAgentChat', () => {
     })
     expect(second.find((c) => c.type === 'session')).toEqual({ type: 'session', contextId: session.contextId })
     expect(answer(second)).toMatch(/^turn 2 /)
+  })
+
+  it('does not continue a session from an earlier agent process', async () => {
+    const cfg = config({ command: `${command} --restart` })
+    const first = await collect({ config: cfg })
+    const old = (first.find((c) => c.type === 'session') as { contextId: string }).contextId
+    shutdownAcpAgents()
+    // The restarted agent hands out the same ids again, here to another chat.
+    const other = (await collect({ config: cfg })).find((c) => c.type === 'session') as { contextId: string }
+    expect(parseAcpSessionRef(other.contextId).sessionId).toBe(parseAcpSessionRef(old).sessionId)
+    const resumed = await collect({
+      config: cfg,
+      messages: [{ role: 'user', content: 'hello' }, { role: 'assistant', content: 'hi' }, { role: 'user', content: 'again' }],
+      session: { contextId: old, newMessageCount: 1 },
+    })
+    expect(answer(resumed)).toMatch(/^turn 1 /)
+    expect(resumed.find((c) => c.type === 'session')).not.toEqual({ type: 'session', contextId: other.contextId })
   })
 
   it('sends images as image blocks', async () => {
