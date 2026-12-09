@@ -76,6 +76,8 @@ export default function ChatsScreen() {
   const [loading, setLoading] = useState(false)
   /** Replies still streaming, in the order the advisors started. */
   const [liveReplies, setLiveReplies] = useState<LiveReply[]>([])
+  /** The conversation the running turn belongs to, so its live replies only show there. */
+  const [liveConversationId, setLiveConversationId] = useState<string | null>(null)
   const [verboseStreaming, setVerboseStreaming] = useState(() => localStorage.getItem('finocurve-chat-verbose') === 'true')
   const [smartRoutingStatus, setSmartRoutingStatus] = useState<SmartRoutingStatus | null>(null)
   const [routerPresentation, setRouterPresentation] = useState<RouterPresentation>({
@@ -121,6 +123,7 @@ export default function ChatsScreen() {
     clearAttachments,
     addAttachmentFiles,
     removePendingAttachment,
+    restoreAttachments,
     handleComposerDragEnter,
     handleComposerDragOver,
     handleComposerDragLeave,
@@ -488,6 +491,7 @@ export default function ChatsScreen() {
     const turn = { conversationId: conversation.id, scheduled: [] as string[], finished: new Set<string>() }
     turnRef.current = turn
 
+    setLiveConversationId(conversation.id)
     setSmartRoutingStatus(null)
     setLoading(true)
     stoppedRef.current = false
@@ -598,6 +602,7 @@ export default function ChatsScreen() {
       turnRef.current = null
       steeringRef.current = false
       setLiveReplies([])
+      setLiveConversationId(null)
       setSmartRoutingStatus(null)
       setLoading(false)
       abortRef.current = null
@@ -616,6 +621,9 @@ export default function ChatsScreen() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loading, queuePaused, queue, selected])
 
+  /** True while the running turn belongs to the selected conversation. */
+  const selectedIsLive = !!selected && loading && liveConversationId === selected.id
+
   const queuedForSelected = selected ? queue.filter((item) => item.conversationId === selected.id) : []
 
   const removeQueued = (id: string) => {
@@ -628,6 +636,7 @@ export default function ChatsScreen() {
     if (!item) return
     removeQueued(id)
     setInput((current) => (current.trim() ? `${item.text}\n${current}` : item.text))
+    restoreAttachments(item.attachments)
     requestAnimationFrame(() => composerRef.current?.focus())
   }
 
@@ -883,7 +892,7 @@ export default function ChatsScreen() {
 
           <ChatMessages
             conversation={selected}
-            liveReplies={liveReplies}
+            liveReplies={selectedIsLive ? liveReplies : []}
             parallelReplies={selectedParticipants.length > 1 && repliesInParallel(selected)}
             verboseStreaming={verboseStreaming}
             smartRoutingStatus={smartRoutingStatus}
@@ -893,10 +902,10 @@ export default function ChatsScreen() {
             profilePicturePath={prefs.profilePicturePath}
             latestUserMessageIndex={latestUserMessageIndex}
             mentionNames={mentionNames}
-            loading={loading}
+            loading={selectedIsLive}
             onFollowUp={handleFollowUp}
             onDeleteMessage={(index) => {
-              if (!selected || loading) return
+              if (!selected || selectedIsLive) return
               deleteMessage(selected.id, index)
             }}
             onEditAgent={(agentId) => navigate(`/settings/agents/${agentId}`)}
