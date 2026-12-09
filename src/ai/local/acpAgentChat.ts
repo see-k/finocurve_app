@@ -136,6 +136,12 @@ export class AcpConnection {
   readonly sessions = new Set<string>()
   /** Sessions given up while a prompt may still run in them; never continued. */
   readonly abandoned = new Set<string>()
+  /**
+   * Sessions whose cancelled prompt the agent has not answered yet. The next
+   * turn waits for it (a steer prompts right after a cancel), so two prompts
+   * never run in one session; past the grace period the session is abandoned.
+   */
+  readonly settling = new Map<string, Promise<void>>()
   /** The slash commands each session was last offered, most recent last. */
   readonly commands = new Map<string, AcpCommand[]>()
   /** The mode FinoCurve last selected in each session. */
@@ -644,6 +650,8 @@ export async function* streamAcpAgentChat(options: AcpStreamOptions): AsyncGener
   const openPermissions = new Set<unknown>()
   let sessionId = ''
   let promptId: number | undefined
+  let promptSettled: Promise<void> | null = null
+  let promptDone = false
   let graceTimer: ReturnType<typeof setTimeout> | null = null
   let aborted = false
 
@@ -670,6 +678,9 @@ export async function* streamAcpAgentChat(options: AcpStreamOptions): AsyncGener
     let resumed = false
     const saved = options.session?.contextId ? parseAcpSessionRef(options.session.contextId) : null
     const wanted = saved?.sessionId
+    // A turn just cancelled in this session (a steer) may still be winding down.
+    const cancelling = saved && saved.generation === conn.generation ? conn.settling.get(saved.sessionId) : undefined
+    if (cancelling) await untilStopped(cancelling)
     if (saved && saved.generation === conn.generation && conn.sessions.has(saved.sessionId)) {
       sessionId = saved.sessionId
       resumed = true
@@ -744,9 +755,9 @@ export async function* streamAcpAgentChat(options: AcpStreamOptions): AsyncGener
     })
 
     const prompt = [{ type: 'text', text }, ...blocks]
-    conn.request('session/prompt', { sessionId, prompt }, undefined, (id) => { promptId = id }).then(
-      (result) => push({ done: true, result }),
-      (error) => push({ done: true, error }),
+    promptSettled = conn.request('session/prompt', { sessionId, prompt }, undefined, (id) => { promptId = id }).then(
+      (result) => { promptDone = true; push({ done: true, result }) },
+      (error) => { promptDone = true; push({ done: true, error }) },
     )
 
     for (;;) {
@@ -768,6 +779,23 @@ export async function* streamAcpAgentChat(options: AcpStreamOptions): AsyncGener
     }
   } finally {
     if (graceTimer) clearTimeout(graceTimer)
+    // Left before the agent confirmed the cancel: hold the session until it
+    // does, or give it up after the grace period, so the next prompt is safe.
+    if (aborted && sessionId && promptSettled && !promptDone && conn.sessions.has(sessionId)) {
+      const id = sessionId
+      const pendingPromptId = promptId
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const confirmed = new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), CANCEL_GRACE_MS) })
+      const settling = Promise.race([promptSettled.then(() => true), confirmed]).then((ok) => {
+        clearTimeout(timer)
+        if (!ok) {
+          conn.abandon(id)
+          if (pendingPromptId !== undefined) conn.settle(pendingPromptId, abortError())
+        }
+        if (conn.settling.get(id) === settling) conn.settling.delete(id)
+      })
+      conn.settling.set(id, settling)
+    }
     signal?.removeEventListener('abort', onAbort)
     if (sessionId) {
       conn.onUpdate(sessionId, null)

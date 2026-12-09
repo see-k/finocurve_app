@@ -215,6 +215,37 @@ describe('streamAcpAgentChat', () => {
     expect(answer(await collect({}))).toMatch(/^turn 1 /)
   })
 
+  it('steers: a prompt right after a cancel waits for the agent to wind down, in the same session', async () => {
+    const controller = new AbortController()
+    let contextId = ''
+    // Stop reading at the first chunk after the abort, as the main process does.
+    for await (const chunk of streamAcpAgentChat({
+      config: config(),
+      expertName: 'Atlas',
+      messages: [{ role: 'user', content: 'slowcancel' }],
+      signal: controller.signal,
+    })) {
+      if (chunk.type === 'session') contextId = chunk.contextId
+      if (chunk.type === 'answer') {
+        controller.abort()
+        break
+      }
+    }
+    expect(contextId).not.toBe('')
+
+    const steered = await collect({
+      messages: [
+        { role: 'user', content: 'start the analysis' },
+        { role: 'assistant', content: 'partial work' },
+        { role: 'user', content: 'focus on fees instead' },
+      ],
+      session: { contextId, newMessageCount: 1 },
+    })
+    // Same session, second turn, and no overlapping-prompt error.
+    expect(steered.find((c) => c.type === 'session')).toEqual({ type: 'session', contextId })
+    expect(answer(steered)).toMatch(/^turn 2 /)
+  })
+
   it('stops promptly while the session is still being set up', async () => {
     const controller = new AbortController()
     const run = collect({ config: config({ command: `${command} --slow-mode`, mode: 'hosted:claude' }), signal: controller.signal })

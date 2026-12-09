@@ -160,6 +160,8 @@ interface ElectronAPI {
       attachments?: { name: string; mimeType: string; dataBase64: string }[]
     }[]
     context: unknown
+    /** Distinct ids stream concurrently; chunks for this request carry the same id. */
+    streamId?: string
   }) => Promise<{
     text: string
     reasoning?: string
@@ -169,15 +171,17 @@ interface ElectronAPI {
     a2aContextId?: string
     aborted?: boolean
   }>
-  aiChatCancel?: () => Promise<{ ok: boolean }>
+  /** Cancels one stream by id, or every stream of this window when no id is given. */
+  aiChatCancel?: (payload?: { streamId?: string }) => Promise<{ ok: boolean }>
   onAiChatChunk?: (
     callback: (
-      chunk:
+      chunk: (
         | { type: 'reasoning' | 'answer'; content: string }
         | { type: 'tool_start'; toolName: string }
         | { type: 'tool_end'; toolName: string; status: 'success' | 'error' }
         | { type: 'follow_ups'; items: { label: string; prompt: string }[] }
         | { type: 'source'; url: string; label?: string }
+      ) & { streamId?: string }
     ) => void
   ) => () => void
   onAppBrowserRemoteIndicator?: (

@@ -8,6 +8,7 @@ import {
   Sparkles,
   Trash2,
   Users,
+  Zap,
 } from 'lucide-react'
 import UserAvatar, { getInitials } from '../../../components/UserAvatar'
 import { isAgentActive, type Agent } from '../../../types/Agent'
@@ -31,6 +32,8 @@ interface ChatHeaderProps {
   loading: boolean
   smartRoutingEnabled: boolean
   onToggleSmartRouting: () => void
+  parallelReplies: boolean
+  onToggleParallelReplies: () => void
   onNavigate: (path: string) => void
   onEditAgent: (agentId: string) => void
   onRequestDeleteSelected: () => void
@@ -55,6 +58,8 @@ export default function ChatHeader({
   loading,
   smartRoutingEnabled,
   onToggleSmartRouting,
+  parallelReplies,
+  onToggleParallelReplies,
   onNavigate,
   onEditAgent,
   onRequestDeleteSelected,
@@ -218,6 +223,28 @@ export default function ChatHeader({
                       onClick={onToggleSmartRouting}
                       disabled={loading}
                       title="@mentions still take priority over smart routing."
+                    >
+                      <i aria-hidden="true" />
+                    </button>
+                  </div>
+                  <div className="chats-screen__routing-setting">
+                    <span>
+                      <strong><Zap size={13} /> Parallel replies</strong>
+                      <small>
+                        {parallelReplies
+                          ? 'Advisors answer at the same time'
+                          : 'Advisors answer in turn, building on each other'}
+                      </small>
+                    </span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-label="Parallel replies"
+                      aria-checked={parallelReplies}
+                      className={`chats-screen__settings-switch ${parallelReplies ? 'chats-screen__settings-switch--active' : ''}`}
+                      onClick={onToggleParallelReplies}
+                      disabled={loading}
+                      title="Turn off to have each advisor see earlier replies before answering."
                     >
                       <i aria-hidden="true" />
                     </button>

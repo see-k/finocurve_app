@@ -22,12 +22,18 @@ export interface ConversationMessage {
   sourceUrl?: string
   /** A2A experts: remote session this reply belongs to, continued on the next turn. */
   a2aSession?: A2ASessionRef
+  /** Assistant turns only: the reply was cut short when the user steered the turn. */
+  interrupted?: boolean
 }
+
+/** How a group's responders reply: all at once (default) or one after another. */
+export type GroupResponseMode = 'parallel' | 'sequential'
 
 /**
  * A persistent chat thread with one or more Agents. A 1:1 chat is simply a Conversation
  * with a single participant; group chats have multiple participantAgentIds. A group can
- * either invite everyone in sequence or use smart routing to choose the useful responders.
+ * either invite everyone or use smart routing to choose the useful responders, and the
+ * responders either reply in parallel or in sequence.
  */
 export interface Conversation {
   id: string
@@ -35,10 +41,20 @@ export interface Conversation {
   participantAgentIds: string[]
   /** When enabled, a hidden routing pass chooses which group participants reply and in what order. */
   smartRoutingEnabled?: boolean
+  /**
+   * Parallel (default when unset): every responder starts at once. Sequential: one at
+   * a time, each seeing earlier replies from the same turn.
+   */
+  responseMode?: GroupResponseMode
   messages: ConversationMessage[]
   createdAt: string
   updatedAt: string
 }
 
 export type ConversationInput = Pick<Conversation, 'title' | 'participantAgentIds'> &
-  Partial<Pick<Conversation, 'smartRoutingEnabled'>>
+  Partial<Pick<Conversation, 'smartRoutingEnabled' | 'responseMode'>>
+
+/** True when a group's responders should reply at the same time. */
+export function repliesInParallel(conversation: Pick<Conversation, 'responseMode'>): boolean {
+  return conversation.responseMode !== 'sequential'
+}

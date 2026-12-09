@@ -680,26 +680,35 @@ export function registerAIHandlers(): void {
     return { insights }
   })
 
-  const chatAbortControllers = new Map<number, AbortController>()
+  /**
+   * One controller per in-flight stream, keyed by window and renderer-chosen
+   * stream id. Distinct ids run concurrently (parallel group replies, the chat
+   * bubble alongside the Chats screen); reusing an id supersedes that stream.
+   * Callers that send no id share a single per-window slot (legacy behaviour).
+   */
+  const chatAbortControllers = new Map<string, AbortController>()
+  const chatStreamKey = (senderId: number, streamId?: string) => `${senderId}:${streamId || 'default'}`
 
   ipcMain.handle('ai-chat-stream', async (
     event,
     payload: {
       messages: ChatMessage[]
       context: ChatContext
+      streamId?: string
     }
   ) => {
-    const service = payload.context.backgroundTask === 'group-routing'
-      ? await getRouterService()
-      : payload.context.agentPersona?.provider
-        ? await getAgentService(payload.context.agentPersona)
-        : await getService()
     const sender = event.sender
-    const senderId = sender.id
+    const streamId = typeof payload.streamId === 'string' && payload.streamId ? payload.streamId : undefined
+    const key = chatStreamKey(sender.id, streamId)
 
-    chatAbortControllers.get(senderId)?.abort()
+    // Register before any await so a cancel sent right after this request is
+    // never missed (IPC messages arrive in order).
+    chatAbortControllers.get(key)?.abort()
     const controller = new AbortController()
-    chatAbortControllers.set(senderId, controller)
+    chatAbortControllers.set(key, controller)
+    const send = (chunk: Record<string, unknown>) => {
+      if (!sender.isDestroyed()) sender.send('ai-chat-chunk', streamId ? { ...chunk, streamId } : chunk)
+    }
 
     let reasoning = ''
     let answer = ''
@@ -709,6 +718,12 @@ export function registerAIHandlers(): void {
     let a2aContextId: string | undefined
 
     try {
+      const service = payload.context.backgroundTask === 'group-routing'
+        ? await getRouterService()
+        : payload.context.agentPersona?.provider
+          ? await getAgentService(payload.context.agentPersona)
+          : await getService()
+
       for await (const chunk of service.chat(payload.messages, payload.context, { signal: controller.signal })) {
         if (controller.signal.aborted) {
           aborted = true
@@ -716,32 +731,31 @@ export function registerAIHandlers(): void {
         }
         if (chunk.type === 'reasoning') {
           reasoning += chunk.content
-          if (!sender.isDestroyed()) sender.send('ai-chat-chunk', { type: 'reasoning', content: chunk.content })
+          send({ type: 'reasoning', content: chunk.content })
         } else if (chunk.type === 'follow_ups') {
           followUps = chunk.items
-          if (!sender.isDestroyed()) sender.send('ai-chat-chunk', { type: 'follow_ups', items: chunk.items })
+          send({ type: 'follow_ups', items: chunk.items })
         } else if (chunk.type === 'source') {
           sourceUrl = chunk.url
-          if (!sender.isDestroyed()) sender.send('ai-chat-chunk', { type: 'source', url: chunk.url, label: chunk.label })
+          send({ type: 'source', url: chunk.url, label: chunk.label })
         } else if (chunk.type === 'session') {
           a2aContextId = chunk.contextId
         } else if (chunk.type === 'answer') {
           answer += chunk.content
-          if (!sender.isDestroyed()) sender.send('ai-chat-chunk', { type: 'answer', content: chunk.content })
+          send({ type: 'answer', content: chunk.content })
         } else {
-          if (!sender.isDestroyed()) sender.send('ai-chat-chunk', chunk)
+          send({ ...chunk })
         }
       }
     } catch (err) {
       if (controller.signal.aborted) {
         aborted = true
       } else {
-        chatAbortControllers.delete(senderId)
         throw err
       }
     } finally {
-      if (chatAbortControllers.get(senderId) === controller) {
-        chatAbortControllers.delete(senderId)
+      if (chatAbortControllers.get(key) === controller) {
+        chatAbortControllers.delete(key)
       }
     }
 
@@ -757,14 +771,21 @@ export function registerAIHandlers(): void {
     }
   })
 
-  ipcMain.handle('ai-chat-cancel', (event) => {
-    const controller = chatAbortControllers.get(event.sender.id)
-    if (controller) {
+  /** Cancels one stream by id, or every stream of the calling window when no id is given. */
+  ipcMain.handle('ai-chat-cancel', (event, payload?: { streamId?: string }) => {
+    const senderId = event.sender.id
+    const keys = payload?.streamId
+      ? [chatStreamKey(senderId, payload.streamId)]
+      : [...chatAbortControllers.keys()].filter((key) => key.startsWith(`${senderId}:`))
+    let cancelled = false
+    for (const key of keys) {
+      const controller = chatAbortControllers.get(key)
+      if (!controller) continue
       controller.abort()
-      chatAbortControllers.delete(event.sender.id)
-      return { ok: true }
+      chatAbortControllers.delete(key)
+      cancelled = true
     }
-    return { ok: false }
+    return { ok: cancelled }
   })
 
   ipcMain.handle('ai-generate-advanced-analysis', async (

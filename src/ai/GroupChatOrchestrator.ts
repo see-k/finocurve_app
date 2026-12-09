@@ -2,6 +2,7 @@ import type { Agent } from '../types/Agent'
 import type { Conversation, ConversationMessage } from '../types/Conversation'
 import { toChatAgentPersona } from './agentPersona'
 import { a2aSessionRef, resumeA2ASession, type A2ASessionRef } from './a2aSession'
+import { isChatStreamAvailable, streamChat } from './chatStream'
 
 export interface GroupTurnChunk {
   type: 'reasoning' | 'answer' | 'tool_start' | 'tool_end' | 'source'
@@ -22,12 +23,27 @@ export interface GroupTurnResult {
   /** A2A experts: remote session this reply belongs to. */
   a2aSession?: A2ASessionRef
   aborted?: boolean
+  /** The request failed; `text` holds a user-displayable error message. */
+  error?: boolean
 }
 
 export interface RunGroupTurnOptions {
   signal?: AbortSignal
   /** Called immediately before each selected agent starts generating a reply. */
   onAgentStart?: (agentId: string) => void
+  /**
+   * Every selected agent starts at once and replies are yielded as they finish.
+   * Responders cannot see each other's replies from the same wave; peer
+   * @mentions in those replies start a follow-up wave that can.
+   */
+  parallel?: boolean
+  /**
+   * Steering: when the user's message addresses no one explicitly, it goes to
+   * exactly these agents (the ones interrupted mid-reply) instead of being routed.
+   */
+  responderIds?: string[]
+  /** Reports every agent scheduled to answer this turn, including peer handoffs. */
+  onResponders?: (agentIds: string[]) => void
   /** Called with live streaming deltas as each agent's reply is generated. */
   onChunk?: (chunk: GroupTurnChunk) => void
   /** Extra chat context shared with every participant (route, portfolio, etc). */
@@ -43,7 +59,7 @@ export interface RunGroupTurnOptions {
 export interface GroupResponderPlan {
   agentIds: string[]
   directlyAddressed: boolean
-  source: 'mention' | 'everyone' | 'random' | 'smart'
+  source: 'mention' | 'everyone' | 'random' | 'smart' | 'steer'
 }
 
 export interface SmartRoutingUpdate {
@@ -341,8 +357,7 @@ async function createSmartResponderPlan(
   signal?: AbortSignal,
   includeRationale = false,
 ): Promise<{ plan: GroupResponderPlan; fallback: boolean; rationale?: string } | null> {
-  const streamChat = window.electronAPI?.aiChatStream
-  if (!streamChat || signal?.aborted) return null
+  if (!isChatStreamAvailable() || signal?.aborted) return null
 
   try {
     const response = await streamChat({
@@ -351,7 +366,7 @@ async function createSmartResponderPlan(
         content: buildSmartRoutingRequest(conversation, agents, userMessage, includeRationale),
       }],
       context: { backgroundTask: 'group-routing' },
-    })
+    }, { signal })
     if (response.aborted || signal?.aborted) return null
 
     const decision = parseSmartRoutingDecision(response.text, agents)
@@ -382,11 +397,40 @@ async function createSmartResponderPlan(
   }
 }
 
+/** Yields each promise's value as soon as it settles, fastest first. Promises must not reject. */
+export async function* inCompletionOrder<T>(tasks: Promise<T>[]): AsyncGenerator<T, void, unknown> {
+  const pending = new Map(tasks.map((task, index) => [index, task.then((value) => ({ index, value }))]))
+  while (pending.size > 0) {
+    const { index, value } = await Promise.race(pending.values())
+    pending.delete(index)
+    yield value
+  }
+}
+
+function toTranscriptMessage(result: GroupTurnResult, agent: Agent): ConversationMessage {
+  return {
+    role: 'assistant',
+    content: result.text,
+    senderAgentId: result.agentId,
+    senderName: agent.name,
+    senderAvatar: agent.image,
+    reasoning: result.reasoning,
+    followUps: result.followUps,
+    sourceUrl: result.sourceUrl,
+    ...(result.a2aSession ? { a2aSession: result.a2aSession } : {}),
+  }
+}
+
 /**
  * Runs one group turn. Direct @mentions route to the addressed agent(s). General
  * turns either use a hidden smart-routing pass or invite everyone in a shuffled
- * order. Each responder sees the transcript so far, including earlier replies
- * from the current turn.
+ * order.
+ *
+ * Sequential (default): agents reply one after another and each responder sees
+ * the transcript so far, including earlier replies from the current turn.
+ * Parallel: every selected agent starts at once and replies are yielded in
+ * completion order; peer @mentions schedule a follow-up wave.
+ *
  * Since the shared ChatMessage/IPC contract has no
  * per-message sender name, replies from other agents are prefixed with
  * "[AgentName]: " when building the transcript sent to the next agent.
@@ -399,12 +443,17 @@ export async function* runGroupTurn(
   userMessage: ConversationMessage,
   options: RunGroupTurnOptions = {},
 ): AsyncGenerator<GroupTurnResult, void, unknown> {
-  const streamChat = window.electronAPI?.aiChatStream
-  if (!streamChat) return
+  if (!isChatStreamAvailable()) return
 
   const agentById = new Map(agents.map((a) => [a.id, a]))
   const transcript: ConversationMessage[] = [...conversation.messages, userMessage]
   let responderPlan = planGroupResponders(conversation, agents, userMessage.content)
+  const steerTargets = (options.responderIds ?? []).filter(
+    (agentId) => agentById.has(agentId) && conversation.participantAgentIds.includes(agentId),
+  )
+  if (responderPlan.source === 'random' && steerTargets.length > 0) {
+    responderPlan = { agentIds: steerTargets, directlyAddressed: true, source: 'steer' }
+  }
   if (options.smartRouting && responderPlan.source === 'random') {
     options.onSmartRoutingUpdate?.({ phase: 'selecting', agentIds: [] })
     const routed = await createSmartResponderPlan(
@@ -429,23 +478,21 @@ export async function* runGroupTurn(
     .map((agentId) => agentById.get(agentId)?.name)
     .filter((name): name is string => !!name)
 
-  // A mutable queue lets agents hand off to peers mid-turn via @mentions without
-  // fighting the router's schedule. `spoken` blocks re-entry (and A<->B loops),
-  // and `addressedByPeer` marks agents pulled in by a peer so they are treated
-  // as directly addressed for that single turn.
-  const remaining = [...responderPlan.agentIds]
+  // `spoken` blocks re-entry (and A<->B loops), and `addressedByPeer` marks
+  // agents pulled in by a peer so they are treated as directly addressed for
+  // that single turn.
   const spoken = new Set<string>()
   const addressedByPeer = new Set<string>()
+  options.onResponders?.([...responderPlan.agentIds])
 
-  while (remaining.length > 0) {
-    if (options.signal?.aborted) return
-    const agentId = remaining.shift()!
-    if (spoken.has(agentId)) continue
-    const agent = agentById.get(agentId)
-    if (!agent) continue
-    spoken.add(agentId)
-
-    const apiMessages = transcript.map((m) => ({
+  /** Streams one agent's reply against a snapshot of the transcript. Never throws. */
+  const requestReply = async (
+    agent: Agent,
+    history: ConversationMessage[],
+    parallelWave: boolean,
+  ): Promise<GroupTurnResult> => {
+    const agentId = agent.id
+    const apiMessages = history.map((m) => ({
       role: m.role,
       content:
         m.role === 'assistant' && m.senderAgentId && m.senderAgentId !== agentId
@@ -469,15 +516,10 @@ export async function* runGroupTurn(
       })
     }
 
-    const unsubscribe = window.electronAPI?.onAiChatChunk?.((chunk) => {
-      if (chunk.type === 'follow_ups') return
-      options.onChunk?.({ agentId, ...chunk })
-    })
-
     try {
       options.onAgentStart?.(agentId)
       // Everything after this expert's last reply (the user's turn and peers' answers) is new to it.
-      const resumeSession = resumeA2ASession(agent, transcript, apiMessages.length)
+      const resumeSession = resumeA2ASession(agent, history, apiMessages.length)
       const { text, reasoning, followUps, sourceUrl, a2aContextId, aborted } = await streamChat({
         messages: apiMessages,
         context: {
@@ -487,14 +529,19 @@ export async function* runGroupTurn(
           groupChat: {
             participantNames,
             directlyAddressed: responderPlan.directlyAddressed || addressedByPeer.has(agentId),
+            ...(parallelWave ? { parallel: true } : {}),
           },
+        },
+      }, {
+        signal: options.signal,
+        onChunk: (chunk) => {
+          if (chunk.type === 'follow_ups') return
+          options.onChunk?.({ agentId, ...chunk })
         },
       })
 
-      unsubscribe?.()
-
       const a2aSession = a2aSessionRef(agent, a2aContextId)
-      const result: GroupTurnResult = {
+      return {
         agentId,
         agentName: agent.name,
         text,
@@ -504,49 +551,87 @@ export async function* runGroupTurn(
         ...(a2aSession ? { a2aSession } : {}),
         aborted,
       }
-      yield result
-
-      if (aborted || options.signal?.aborted) return
-
-      transcript.push({
-        role: 'assistant',
-        content: text,
-        senderAgentId: agentId,
-        senderName: agent.name,
-        senderAvatar: agent.image,
-        reasoning,
-        followUps,
-        sourceUrl,
-        ...(a2aSession ? { a2aSession } : {}),
-      })
-
-      // Let the agent hand off to peers it @mentioned. Promote/insert them at
-      // the front of the remaining queue without duplicating router-scheduled
-      // agents or re-running anyone who already spoke this turn.
-      const mentioned = findMentionedAgentIds(text, availableIds, agentById)
-      if (mentioned.length > 0) {
-        const { queue, scheduled } = applyPeerMentionsToQueue({
-          remaining,
-          mentioned,
-          spoken,
-          speakerId: agentId,
-        })
-        if (scheduled.length > 0) {
-          remaining.splice(0, remaining.length, ...queue)
-          for (const scheduledId of scheduled) addressedByPeer.add(scheduledId)
-          options.onSmartRoutingUpdate?.({
-            phase: 'selected',
-            agentIds: [...spoken, ...remaining],
-          })
-        }
-      }
     } catch (err) {
-      unsubscribe?.()
-      yield {
+      return {
         agentId,
         agentName: agent.name,
         text: `Error: ${err instanceof Error ? err.message : 'Unknown error'}`,
+        error: true,
       }
     }
+  }
+
+  /**
+   * Applies a reply's peer @mentions to `queue`, promoting/inserting mentioned
+   * peers without duplicating scheduled agents or re-running anyone who spoke.
+   */
+  const scheduleHandoffs = (result: GroupTurnResult, queue: string[]) => {
+    const mentioned = findMentionedAgentIds(result.text, availableIds, agentById)
+    if (mentioned.length === 0) return
+    const { queue: nextQueue, scheduled } = applyPeerMentionsToQueue({
+      remaining: queue,
+      mentioned,
+      spoken,
+      speakerId: result.agentId,
+    })
+    if (scheduled.length === 0) return
+    queue.splice(0, queue.length, ...nextQueue)
+    for (const scheduledId of scheduled) addressedByPeer.add(scheduledId)
+    options.onResponders?.([...spoken, ...queue])
+    options.onSmartRoutingUpdate?.({
+      phase: 'selected',
+      agentIds: [...spoken, ...queue],
+    })
+  }
+
+  if (options.parallel) {
+    let wave = responderPlan.agentIds.filter((agentId) => agentById.has(agentId))
+    while (wave.length > 0) {
+      if (options.signal?.aborted) return
+      const waveAgents = [...new Set(wave)]
+        .filter((agentId) => !spoken.has(agentId))
+        .map((agentId) => agentById.get(agentId)!)
+      if (waveAgents.length === 0) return
+      for (const agent of waveAgents) spoken.add(agent.id)
+
+      // Everyone in this wave answers the same snapshot, so nobody waits on a peer.
+      const snapshot = [...transcript]
+      const nextWave: string[] = []
+      for await (const result of inCompletionOrder(
+        waveAgents.map((agent) => requestReply(agent, snapshot, waveAgents.length > 1)),
+      )) {
+        // After a stop or steer, keep draining so every interrupted agent's
+        // partial reply still reaches the caller; just schedule nothing new.
+        yield result
+        if (options.signal?.aborted || result.aborted || result.error) continue
+        transcript.push(toTranscriptMessage(result, agentById.get(result.agentId)!))
+        scheduleHandoffs(result, nextWave)
+      }
+      if (options.signal?.aborted) return
+      wave = nextWave
+    }
+    return
+  }
+
+  // A mutable queue lets agents hand off to peers mid-turn via @mentions without
+  // fighting the router's existing schedule.
+  const remaining = [...responderPlan.agentIds]
+
+  while (remaining.length > 0) {
+    if (options.signal?.aborted) return
+    const agentId = remaining.shift()!
+    if (spoken.has(agentId)) continue
+    const agent = agentById.get(agentId)
+    if (!agent) continue
+    spoken.add(agentId)
+
+    const result = await requestReply(agent, transcript, false)
+    yield result
+
+    if (result.aborted || options.signal?.aborted) return
+    if (result.error) continue
+
+    transcript.push(toTranscriptMessage(result, agent))
+    scheduleHandoffs(result, remaining)
   }
 }

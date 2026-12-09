@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
-import type { Conversation, ConversationInput, ConversationMessage } from '../types/Conversation'
+import type { Conversation, ConversationInput, ConversationMessage, GroupResponseMode } from '../types/Conversation'
 import {
   CONVERSATIONS_STORAGE_KEY,
   getCoreDataItem,
@@ -90,6 +90,7 @@ export function useConversations() {
       title: input.title,
       participantAgentIds: input.participantAgentIds,
       smartRoutingEnabled: input.smartRoutingEnabled ?? false,
+      ...(input.responseMode ? { responseMode: input.responseMode } : {}),
       messages: [],
       createdAt: now,
       updatedAt: now,
@@ -137,6 +138,14 @@ export function useConversations() {
     )))
   }, [])
 
+  const setResponseMode = useCallback((id: string, responseMode: GroupResponseMode) => {
+    setConversations((prev) => prev.map((c) => (
+      c.id === id
+        ? { ...c, responseMode, updatedAt: new Date().toISOString() }
+        : c
+    )))
+  }, [])
+
   const setParticipants = useCallback((id: string, participantAgentIds: string[]) => {
     const uniqueParticipantIds = [...new Set(participantAgentIds)]
     if (uniqueParticipantIds.length === 0) return
@@ -167,6 +176,7 @@ export function useConversations() {
     replaceMessages,
     deleteMessage,
     setSmartRouting,
+    setResponseMode,
     setParticipants,
     deleteConversation,
   }
