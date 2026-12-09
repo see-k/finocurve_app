@@ -761,6 +761,9 @@ export class LocalAIService implements AIService {
           )
           : 'There are no other peers available to hand off to in this room.') +
         ' ' +
+        (context.groupChat.parallel && peerNames.length > 0
+          ? 'Other advisors are answering this same message at the same time and you cannot see their replies yet, so answer independently from your own expertise rather than waiting for or speculating about theirs. '
+          : '') +
         (context.groupChat.directlyAddressed
           ? 'You were directly addressed (by the user or a peer handoff), so answer the request directly.'
           : 'The group was addressed generally; contribute only what your perspective genuinely adds.')

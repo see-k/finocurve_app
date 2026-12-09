@@ -1,5 +1,5 @@
 import { useEffect, type DragEvent, type KeyboardEvent, type RefObject } from 'react'
-import { ArrowUp, FileText, Paperclip, Square, Users, X, BrainCircuit, SquareSlash } from 'lucide-react'
+import { ArrowUp, FileText, Paperclip, Square, Users, X, BrainCircuit, SquareSlash, Navigation, ListPlus, Pencil, Play } from 'lucide-react'
 import type { AcpCommand } from '../../../ai/acpConfig'
 import UserAvatar, { getInitials } from '../../../components/UserAvatar'
 import { renderTextWithMentions } from '../../../components/ai/ChatMessageContent'
@@ -11,6 +11,7 @@ import {
   formatAttachmentSize,
   type MentionDraft,
   type PendingAttachment,
+  type QueuedMessage,
 } from './chatUtils'
 
 export interface MentionSuggestion {
@@ -60,8 +61,20 @@ interface ChatComposerProps {
   onDragLeave: (event: DragEvent<HTMLDivElement>) => void
   onDrop: (event: DragEvent<HTMLDivElement>) => void
   onAttachClick: () => void
+  /** Sends when idle; queues behind the running turn while advisors reply. */
   onSend: () => void
+  /** Interrupts the advisors still replying and sends them this message next. */
+  onSteer: () => void
   onStop: () => void
+  /** This conversation's messages waiting for the running turn to end. */
+  queuedMessages: QueuedMessage[]
+  queuePaused: boolean
+  /** A turn of this conversation is running, so a message can steer it. */
+  canSteer: boolean
+  onResumeQueue: () => void
+  onRemoveQueued: (id: string) => void
+  onEditQueued: (id: string) => void
+  onSteerQueued: (id: string) => void
 }
 
 export default function ChatComposer({
@@ -102,8 +115,18 @@ export default function ChatComposer({
   onDrop,
   onAttachClick,
   onSend,
+  onSteer,
   onStop,
+  queuedMessages,
+  queuePaused,
+  canSteer,
+  onResumeQueue,
+  onRemoveQueued,
+  onEditQueued,
+  onSteerQueued,
 }: ChatComposerProps) {
+  const hasDraft = !!input.trim() || pendingAttachments.length > 0
+  const canSubmit = hasDraft && participants.length > 0 && !isReadingAttachments
   const firstNameCounts = new Map<string, number>()
   participants.forEach((participant) => {
     const firstName = participant.name.trim().split(/\s+/)[0].toLocaleLowerCase()
@@ -208,7 +231,6 @@ export default function ChatComposer({
                   : ''
               }
               onClick={() => onMentionSelect(participant.name)}
-              disabled={loading}
               title={`Only ${participant.name} will respond`}
             >
               @{participant.name}
@@ -220,11 +242,53 @@ export default function ChatComposer({
               ? 'chats-screen__mention-chip--active'
               : ''}
             onClick={() => onMentionSelect('everyone')}
-            disabled={loading}
             title="Invite every advisor in a fresh order"
           >
             @everyone
           </button>
+        </div>
+      )}
+      {queuedMessages.length > 0 && (
+        <div className="chats-screen__queue" aria-label="Queued messages">
+          <div className="chats-screen__queue-heading">
+            <strong>{queuedMessages.length === 1 ? '1 queued message' : `${queuedMessages.length} queued messages`}</strong>
+            <small>
+              {queuePaused
+                ? 'Paused after stop'
+                : loading
+                ? 'Sends when the current replies finish'
+                : 'Sending next'}
+            </small>
+            {queuePaused && (
+              <button type="button" className="chats-screen__queue-resume" onClick={onResumeQueue} title="Send queued messages">
+                <Play size={11} /> Resume
+              </button>
+            )}
+          </div>
+          <ol>
+            {queuedMessages.map((item) => (
+              <li key={item.id} className={item.steerResponderIds ? 'chats-screen__queue-item--steer' : ''}>
+                <span className="chats-screen__queue-text">
+                  {item.steerResponderIds && <b>Steer</b>}
+                  {item.text || '(See attached files)'}
+                  {item.attachments.length > 0 && (
+                    <small> · {item.attachments.length} file{item.attachments.length === 1 ? '' : 's'}</small>
+                  )}
+                </span>
+                {canSteer && !item.steerResponderIds && (
+                  <button type="button" onClick={() => onSteerQueued(item.id)} aria-label="Steer with this message now" title="Steer now">
+                    <Navigation size={12} />
+                  </button>
+                )}
+                <button type="button" onClick={() => onEditQueued(item.id)} aria-label="Edit queued message" title="Edit">
+                  <Pencil size={12} />
+                </button>
+                <button type="button" onClick={() => onRemoveQueued(item.id)} aria-label="Remove queued message" title="Remove">
+                  <X size={12} />
+                </button>
+              </li>
+            ))}
+          </ol>
         </div>
       )}
       <div
@@ -268,7 +332,6 @@ export default function ChatComposer({
                 <button
                   type="button"
                   onClick={() => onRemoveAttachment(attachment.id)}
-                  disabled={loading}
                   aria-label={`Remove ${attachment.name}`}
                   title="Remove attachment"
                 >
@@ -284,7 +347,6 @@ export default function ChatComposer({
             className="chats-screen__attach"
             onClick={onAttachClick}
             disabled={
-              loading ||
               isReadingAttachments ||
               pendingAttachments.length >= MAX_CHAT_ATTACHMENTS ||
               participants.length === 0
@@ -328,13 +390,15 @@ export default function ChatComposer({
               }}
               placeholder={participants.length === 0
                 ? 'Reactivate or add an expert to continue…'
+                : loading
+                ? 'Queue a follow-up, or steer the advisors replying now…'
                 : participants.length > 1
                 ? 'Message everyone, or @ an advisor directly…'
                 : commandsAvailable
                 ? `Message ${conversationTitle}, or / for commands…`
                 : `Message ${conversationTitle}…`}
               rows={1}
-              disabled={loading || participants.length === 0}
+              disabled={participants.length === 0}
               aria-label={`Message ${conversationTitle}`}
               aria-autocomplete="list"
               aria-expanded={showCommands || (!!mentionDraft && mentionSuggestions.length > 0)}
@@ -347,15 +411,35 @@ export default function ChatComposer({
               onKeyDown={onKeyDown}
             />
           </div>
+          {loading && canSteer && (
+            <button
+              type="button"
+              className="chats-screen__send chats-screen__send--secondary"
+              onClick={onSteer}
+              disabled={!canSubmit}
+              aria-label="Steer the advisors replying now"
+              title="Steer: interrupt the advisors still replying and send this to them now (⌘/Ctrl + Enter)"
+            >
+              <Navigation size={15} />
+            </button>
+          )}
+          {loading && (
+            <button
+              type="button"
+              className="chats-screen__send chats-screen__send--secondary"
+              onClick={onSend}
+              disabled={!canSubmit}
+              aria-label="Queue message"
+              title="Queue: send this when the current replies finish (Enter)"
+            >
+              <ListPlus size={16} />
+            </button>
+          )}
           <button
             type="button"
             className={`chats-screen__send ${loading ? 'chats-screen__send--stop' : ''}`}
             onClick={loading ? onStop : onSend}
-            disabled={!loading && (
-              (!input.trim() && pendingAttachments.length === 0) ||
-              participants.length === 0 ||
-              isReadingAttachments
-            )}
+            disabled={!loading && !canSubmit}
             aria-label={loading ? 'Stop response' : 'Send message'}
             title={loading ? 'Stop response' : 'Send message'}
           >
@@ -377,7 +461,10 @@ export default function ChatComposer({
         <span>·</span>
         {participants.length > 1 && <><b>@mention for a direct reply</b><span>·</span></>}
         <b>Attach, paste, or drop files</b><span>·</span>
-        Enter to send <span>·</span> Shift + Enter for a new line
+        {loading
+          ? <>Enter to queue <span>·</span> {canSteer ? <>⌘/Ctrl + Enter to steer <span>·</span> </> : null}</>
+          : <>Enter to send <span>·</span> </>}
+        Shift + Enter for a new line
       </p>
     </footer>
   )

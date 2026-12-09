@@ -84,23 +84,25 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('ai-acp-commands', payload),
   aiGenerateInsights: (payload: { documents: unknown[]; portfolioContext?: unknown }) =>
     ipcRenderer.invoke('ai-generate-insights', payload),
-  aiChatStream: (payload: { messages: unknown[]; context: unknown }) =>
+  aiChatStream: (payload: { messages: unknown[]; context: unknown; streamId?: string }) =>
     ipcRenderer.invoke('ai-chat-stream', payload),
-  aiChatCancel: () => ipcRenderer.invoke('ai-chat-cancel'),
+  aiChatCancel: (payload?: { streamId?: string }) => ipcRenderer.invoke('ai-chat-cancel', payload),
   onAiChatChunk: (
     callback: (
-      chunk:
+      chunk: (
         | { type: 'reasoning' | 'answer'; content: string }
         | { type: 'follow_ups'; items: { label: string; prompt: string }[] }
         | { type: 'source'; url: string; label?: string }
+      ) & { streamId?: string }
     ) => void
   ) => {
     const handler = (
       _: unknown,
-      chunk:
+      chunk: (
         | { type: 'reasoning' | 'answer'; content: string }
         | { type: 'follow_ups'; items: { label: string; prompt: string }[] }
         | { type: 'source'; url: string; label?: string }
+      ) & { streamId?: string }
     ) => callback(chunk)
     ipcRenderer.on('ai-chat-chunk', handler)
     return () => ipcRenderer.removeListener('ai-chat-chunk', handler)

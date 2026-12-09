@@ -6,6 +6,7 @@ import { usePreferences } from '../../store/usePreferences'
 import { useAgents } from '../../store/useAgents'
 import { agentsRequiringProviderDataShare } from '../../ai/bedrockRetention'
 import { toChatAgentPersona } from '../../ai/agentPersona'
+import { isChatStreamAvailable, streamChat, type ChatStreamChunk } from '../../ai/chatStream'
 import { a2aSessionRef, isA2ASessionRef, resumeA2ASession, type A2ASessionRef } from '../../ai/a2aSession'
 import { DEFAULT_AGENT_ID, isAgentActive, isDefaultAgent } from '../../types/Agent'
 import type { Agent } from '../../types/Agent'
@@ -570,20 +571,23 @@ export default function AIChatBubble() {
   }
 
   const stoppedByUserRef = useRef(false)
+  const chatAbortRef = useRef<AbortController | null>(null)
 
   const handleStop = () => {
     stoppedByUserRef.current = true
-    void window.electronAPI?.aiChatCancel?.()
+    // Cancels only the bubble's own stream, never the Chats screen's.
+    chatAbortRef.current?.abort()
   }
 
   const runChatWithHistory = async (historyForApi: ChatMessage[]) => {
-    const streamChat = window.electronAPI?.aiChatStream
-    if (!streamChat) {
+    if (!isChatStreamAvailable()) {
       setLoading(false)
       setError('AI chat is not available.')
       return
     }
     stoppedByUserRef.current = false
+    const controller = new AbortController()
+    chatAbortRef.current = controller
 
     const portfolioContext =
       portfolio && totalValue >= 0
@@ -596,7 +600,7 @@ export default function AIChatBubble() {
           }
         : undefined
 
-    const unsubscribe = window.electronAPI?.onAiChatChunk?.((chunk) => {
+    const onChunk = (chunk: ChatStreamChunk) => {
       if (chunk.type === 'follow_ups') {
         setStreamingFollowUps(chunk.items)
         return
@@ -611,7 +615,7 @@ export default function AIChatBubble() {
           ? { ...prev, reasoning: prev.reasoning + chunk.content }
           : { ...prev, answer: prev.answer + chunk.content }
       )
-    })
+    }
 
     try {
       const chatMessages = historyForApi.map((m) => {
@@ -652,10 +656,9 @@ export default function AIChatBubble() {
             : {}),
           ...(a2aSession ? { a2aSession } : {}),
         },
-      })
+      }, { signal: controller.signal, onChunk })
       const replySession = a2aSessionRef(agent, a2aContextId)
 
-      unsubscribe?.()
       setStreaming({ reasoning: '', answer: '' })
       setStreamingFollowUps([])
       setStreamingSourceUrl('')
@@ -679,7 +682,6 @@ export default function AIChatBubble() {
         },
       ])
     } catch (e) {
-      unsubscribe?.()
       setStreaming({ reasoning: '', answer: '' })
       setStreamingFollowUps([])
       setStreamingSourceUrl('')
@@ -695,6 +697,7 @@ export default function AIChatBubble() {
         },
       ])
     } finally {
+      if (chatAbortRef.current === controller) chatAbortRef.current = null
       setLoading(false)
       setStreamingAgentId(null)
     }

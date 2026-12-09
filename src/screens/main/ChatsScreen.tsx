@@ -13,12 +13,13 @@ import { useAgents } from '../../store/useAgents'
 import { useConversations } from '../../store/useConversations'
 import { agentsRequiringProviderDataShare } from '../../ai/bedrockRetention'
 import { runGroupTurn } from '../../ai/GroupChatOrchestrator'
+import { isChatStreamAvailable, streamChat } from '../../ai/chatStream'
 import { toChatAgentPersona } from '../../ai/agentPersona'
 import { a2aSessionRef, resumeA2ASession } from '../../ai/a2aSession'
 import type { Agent } from '../../types/Agent'
 import { isAcpAgent, isAgentActive } from '../../types/Agent'
 import { findCommandDraft, matchCommands, type AcpCommand } from '../../ai/acpConfig'
-import type { Conversation, ConversationMessage } from '../../types/Conversation'
+import { repliesInParallel, type Conversation, type ConversationMessage } from '../../types/Conversation'
 import type { ChatAttachment } from '../../ai/types'
 import { aggregateAssetValueProvenance, toFinancialAuditContext } from '../../lib/financialProvenance'
 import NewConversationModal from './NewConversationModal'
@@ -30,7 +31,14 @@ import DeleteConversationDialog from './chats/DeleteConversationDialog'
 import { useChatAttachments } from './chats/useChatAttachments'
 import {
   containsMention,
+  emptyLiveReply,
+  enqueueSteer,
   findMentionDraft,
+  pendingResponderIds,
+  type QueuedMessage,
+  updateLiveReplies,
+  type LiveChunk,
+  type LiveReply,
   getModelProviderLabel,
   type AgentProviderPresentation,
   type MentionDraft,
@@ -51,6 +59,7 @@ export default function ChatsScreen() {
     renameConversation,
     setParticipants,
     setSmartRouting,
+    setResponseMode,
     deleteMessage,
     deleteConversation,
   } = useConversations()
@@ -65,11 +74,10 @@ export default function ChatsScreen() {
   const [conversationQuery, setConversationQuery] = useState('')
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
-  const [streamingAgentId, setStreamingAgentId] = useState<string | null>(null)
-  const [streamingText, setStreamingText] = useState('')
-  const [streamingSourceUrl, setStreamingSourceUrl] = useState('')
-  const [streamingReasoning, setStreamingReasoning] = useState('')
-  const [streamingTools, setStreamingTools] = useState<{ name: string; status: 'running' | 'success' | 'error' }[]>([])
+  /** Replies still streaming, in the order the advisors started. */
+  const [liveReplies, setLiveReplies] = useState<LiveReply[]>([])
+  /** The conversation the running turn belongs to, so its live replies only show there. */
+  const [liveConversationId, setLiveConversationId] = useState<string | null>(null)
   const [verboseStreaming, setVerboseStreaming] = useState(() => localStorage.getItem('finocurve-chat-verbose') === 'true')
   const [smartRoutingStatus, setSmartRoutingStatus] = useState<SmartRoutingStatus | null>(null)
   const [routerPresentation, setRouterPresentation] = useState<RouterPresentation>({
@@ -89,8 +97,15 @@ export default function ChatsScreen() {
   const [acpCommands, setAcpCommands] = useState<AcpCommand[]>([])
   const [commandDraft, setCommandDraft] = useState<{ query: string } | null>(null)
   const [activeCommandIndex, setActiveCommandIndex] = useState(0)
-  const streamingAgentIdRef = useRef<string | null>(null)
   const abortRef = useRef<AbortController | null>(null)
+  /** The running turn: its conversation, who is scheduled to answer, and who has finished. */
+  const turnRef = useRef<{ conversationId: string; scheduled: string[]; finished: Set<string> } | null>(null)
+  /** Set while a steer interrupts the turn, so partial replies are kept instead of dropped. */
+  const steeringRef = useRef(false)
+  /** Messages typed while advisors were replying, sent in order once each turn ends. */
+  const [queue, setQueue] = useState<QueuedMessage[]>([])
+  /** Stop pauses the queue so nothing goes out unexpectedly after the user halts a turn. */
+  const [queuePaused, setQueuePaused] = useState(false)
   const stoppedRef = useRef(false)
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const composerRef = useRef<HTMLTextAreaElement>(null)
@@ -98,6 +113,7 @@ export default function ChatsScreen() {
   const pendingCaretRef = useRef<number | null>(null)
   const chatSettingsRef = useRef<HTMLDivElement>(null)
 
+  // Attachments stay available while advisors reply, for queued and steering messages.
   const {
     pendingAttachments,
     attachmentError,
@@ -107,11 +123,12 @@ export default function ChatsScreen() {
     clearAttachments,
     addAttachmentFiles,
     removePendingAttachment,
+    restoreAttachments,
     handleComposerDragEnter,
     handleComposerDragOver,
     handleComposerDragLeave,
     handleComposerDrop,
-  } = useChatAttachments(loading)
+  } = useChatAttachments(false)
 
   const selectedId = searchParams.get('conversationId')
   const selected = useMemo(
@@ -187,7 +204,7 @@ export default function ChatsScreen() {
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ block: 'end' })
-  }, [selected?.id, selected?.messages.length, streamingText, streamingReasoning, streamingTools, smartRoutingStatus?.phase])
+  }, [selected?.id, selected?.messages.length, liveReplies, smartRoutingStatus?.phase])
 
   const toggleVerboseStreaming = () => {
     setVerboseStreaming((current) => {
@@ -197,41 +214,20 @@ export default function ChatsScreen() {
     })
   }
 
-  const resetStreamingActivity = () => {
-    setStreamingReasoning('')
-    setStreamingTools([])
+  const startLiveReply = (agentId: string) => {
+    setLiveReplies((previous) => [
+      ...previous.filter((reply) => reply.agentId !== agentId),
+      emptyLiveReply(agentId),
+    ])
   }
 
-  const handleLiveChunk = (chunk: {
-    type: 'reasoning' | 'answer' | 'tool_start' | 'tool_end' | 'source'
-    content?: string
-    toolName?: string
-    status?: 'success' | 'error'
-    url?: string
-  }) => {
-    if (chunk.type === 'source' && chunk.url) {
-      setStreamingSourceUrl(chunk.url)
-    } else if (chunk.type === 'answer' && chunk.content) {
-      setStreamingText((previous) => previous + chunk.content)
-    } else if (chunk.type === 'reasoning' && chunk.content) {
-      setStreamingReasoning((previous) => previous + chunk.content)
-    } else if (chunk.type === 'tool_start' && chunk.toolName) {
-      setStreamingTools((previous) => [...previous, { name: chunk.toolName!, status: 'running' }])
-    } else if (chunk.type === 'tool_end' && chunk.toolName) {
-      setStreamingTools((previous) => {
-        let index = -1
-        for (let toolIndex = previous.length - 1; toolIndex >= 0; toolIndex -= 1) {
-          if (previous[toolIndex].name === chunk.toolName && previous[toolIndex].status === 'running') {
-            index = toolIndex
-            break
-          }
-        }
-        if (index < 0) return previous
-        return previous.map((tool, toolIndex) => toolIndex === index
-          ? { ...tool, status: chunk.status ?? 'success' }
-          : tool)
-      })
-    }
+  const finishLiveReply = (agentId: string) => {
+    setLiveReplies((previous) => previous.filter((reply) => reply.agentId !== agentId))
+  }
+
+  const handleLiveChunk = (agentId: string, chunk: LiveChunk) => {
+    if (chunk.type === 'follow_ups') return
+    setLiveReplies((previous) => updateLiveReplies(previous, agentId, chunk))
   }
 
   useEffect(() => {
@@ -409,35 +405,97 @@ export default function ChatsScreen() {
   }
   const baseContext = { currentRoute: location.pathname, portfolioContext, userProfile }
 
+  /**
+   * Hard stop: cancels this screen's streams and pauses the queue so nothing
+   * queued goes out until the user resumes it or sends again.
+   */
   const handleStop = () => {
     stoppedRef.current = true
+    steeringRef.current = false
+    setQueuePaused(true)
     setSmartRoutingStatus(null)
+    // Cancels only this screen's streams (each one listens to the signal).
     abortRef.current?.abort()
-    void window.electronAPI?.aiChatCancel?.()
   }
 
-  const handleSend = async () => {
-    if (
-      !selected ||
-      selectedParticipants.length === 0 ||
-      (!input.trim() && pendingAttachments.length === 0) ||
-      loading ||
-      isReadingAttachments
-    ) return
-    const text = input.trim()
-    const apiAttachments: ChatAttachment[] = pendingAttachments.map((attachment) => ({
-      name: attachment.name,
-      mimeType: attachment.mimeType,
-      dataBase64: attachment.dataBase64,
-    }))
-    const displayContent = text || '(See attached files)'
-
+  /** Takes what is in the composer as a message, clearing the composer. */
+  const takeComposerMessage = (conversationId: string): QueuedMessage | null => {
+    if ((!input.trim() && pendingAttachments.length === 0) || isReadingAttachments) return null
+    const message: QueuedMessage = {
+      id: `queued-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      conversationId,
+      text: input.trim(),
+      attachments: pendingAttachments.map((attachment) => ({
+        name: attachment.name,
+        mimeType: attachment.mimeType,
+        dataBase64: attachment.dataBase64,
+      })),
+    }
     clearAttachments()
     setInput('')
     setMentionDraft(null)
+    return message
+  }
+
+  /**
+   * Steers the running turn: interrupts the advisors still working (keeping
+   * what they wrote so far) and sends `message` to them next. ACP and A2A
+   * experts continue the same remote session, so they keep their context.
+   */
+  const steerWith = (message: QueuedMessage) => {
+    const turn = turnRef.current
+    const steerResponderIds = turn && turn.conversationId === message.conversationId
+      ? pendingResponderIds(turn.scheduled, turn.finished)
+      : []
+    setQueue((previous) => enqueueSteer(previous, { ...message, steerResponderIds }))
+    setQueuePaused(false)
+    if (turn && turn.conversationId === message.conversationId) {
+      steeringRef.current = true
+      abortRef.current?.abort()
+    }
+  }
+
+  /** Enter: sends now when idle, otherwise queues behind the running turn. */
+  const handleSend = () => {
+    if (!selected || selectedParticipants.length === 0) return
+    const message = takeComposerMessage(selected.id)
+    if (!message) return
+    setQueuePaused(false)
+    if (loading) {
+      setQueue((previous) => [...previous, message])
+    } else {
+      void runTurn(selected, message)
+    }
+  }
+
+  /** Cmd/Ctrl+Enter or the steer button while advisors are replying. */
+  const handleSteer = () => {
+    if (!selected || selectedParticipants.length === 0) return
+    if (!loading) {
+      handleSend()
+      return
+    }
+    const message = takeComposerMessage(selected.id)
+    if (message) steerWith(message)
+  }
+
+  const runTurn = async (conversation: Conversation, queued: QueuedMessage) => {
+    if (turnRef.current) return
+    const participants = conversation.participantAgentIds
+      .map((agentId) => agentById.get(agentId))
+      .filter((agent): agent is Agent => !!agent && isAgentActive(agent))
+    if (participants.length === 0) return
+
+    const apiAttachments = queued.attachments
+    const displayContent = queued.text || '(See attached files)'
+    const turn = { conversationId: conversation.id, scheduled: [] as string[], finished: new Set<string>() }
+    turnRef.current = turn
+
+    setLiveConversationId(conversation.id)
     setSmartRoutingStatus(null)
     setLoading(true)
     stoppedRef.current = false
+    steeringRef.current = false
     const controller = new AbortController()
     abortRef.current = controller
 
@@ -448,124 +506,143 @@ export default function ChatsScreen() {
       senderAvatar: prefs.profilePicturePath ?? undefined,
       ...(apiAttachments.length > 0 ? { attachments: apiAttachments } : {}),
     }
-    appendMessage(selected.id, userMessage)
+    appendMessage(conversation.id, userMessage)
+
+    /** Keeps an interrupted reply when steering so the advisor (and the user) see where it left off. */
+    const keepReply = (aborted: boolean | undefined, text: string) =>
+      !stoppedRef.current && (!aborted || (steeringRef.current && text.trim().length > 0))
 
     try {
-      if (selectedParticipants.length === 1) {
-        const agent = selectedParticipants[0]
-        if (!agent || !window.electronAPI?.aiChatStream) return
-        streamingAgentIdRef.current = agent.id
-        setStreamingAgentId(agent.id)
-        setStreamingText('')
-        setStreamingSourceUrl('')
-        resetStreamingActivity()
+      if (participants.length === 1) {
+        const agent = participants[0]
+        if (!isChatStreamAvailable()) return
+        turn.scheduled = [agent.id]
+        startLiveReply(agent.id)
 
-        const unsubscribe = window.electronAPI.onAiChatChunk?.((chunk) => {
-          if (chunk.type !== 'follow_ups') handleLiveChunk(chunk)
-        })
-
-        try {
-          const chatMessages = [...selected.messages, userMessage].map((message) => {
-            const messageAttachments = message.role === 'user'
-              ? message.attachments?.filter((attachment) => attachment.dataBase64.length > 0)
-              : undefined
-            return {
-              role: message.role,
-              content: message.content,
-              ...(messageAttachments?.length ? { attachments: messageAttachments } : {}),
-            }
-          })
-          const a2aSession = resumeA2ASession(agent, selected.messages, chatMessages.length)
-          const {
-            text: reply,
-            reasoning,
-            followUps,
-            sourceUrl,
-            a2aContextId,
-            aborted,
-          } = await window.electronAPI.aiChatStream({
-            messages: chatMessages,
-            context: {
-              ...baseContext,
-              agentPersona: toChatAgentPersona(agent),
-              ...(a2aSession ? { a2aSession } : {}),
-            },
-          })
-          const replySession = a2aSessionRef(agent, a2aContextId)
-
-          if (!aborted && !stoppedRef.current) {
-            appendMessage(selected.id, {
-              role: 'assistant',
-              content: reply || 'No response.',
-              senderAgentId: agent.id,
-              senderName: agent.name,
-              senderAvatar: agent.image,
-              reasoning,
-              followUps,
-              sourceUrl,
-              ...(replySession ? { a2aSession: replySession } : {}),
-            })
+        const chatMessages = [...conversation.messages, userMessage].map((message) => {
+          const messageAttachments = message.role === 'user'
+            ? message.attachments?.filter((attachment) => attachment.dataBase64.length > 0)
+            : undefined
+          return {
+            role: message.role,
+            content: message.content,
+            ...(messageAttachments?.length ? { attachments: messageAttachments } : {}),
           }
-        } finally {
-          unsubscribe?.()
-        }
-      } else {
-        const participants = selectedParticipants
+        })
+        const a2aSession = resumeA2ASession(agent, conversation.messages, chatMessages.length)
+        const {
+          text: reply,
+          reasoning,
+          followUps,
+          sourceUrl,
+          a2aContextId,
+          aborted,
+        } = await streamChat({
+          messages: chatMessages,
+          context: {
+            ...baseContext,
+            agentPersona: toChatAgentPersona(agent),
+            ...(a2aSession ? { a2aSession } : {}),
+          },
+        }, {
+          signal: controller.signal,
+          onChunk: (chunk) => handleLiveChunk(agent.id, chunk),
+        })
+        const replySession = a2aSessionRef(agent, a2aContextId)
 
-        for await (const result of runGroupTurn(selected, participants, userMessage, {
+        if (keepReply(aborted, reply)) {
+          appendMessage(conversation.id, {
+            role: 'assistant',
+            content: reply || 'No response.',
+            senderAgentId: agent.id,
+            senderName: agent.name,
+            senderAvatar: agent.image,
+            reasoning,
+            ...(aborted ? { interrupted: true } : { followUps }),
+            sourceUrl,
+            ...(replySession ? { a2aSession: replySession } : {}),
+          })
+        }
+        if (!aborted) turn.finished.add(agent.id)
+      } else {
+        for await (const result of runGroupTurn(conversation, participants, userMessage, {
           signal: controller.signal,
           baseContext,
-          smartRouting: selected.smartRoutingEnabled === true,
+          smartRouting: conversation.smartRoutingEnabled === true,
+          parallel: repliesInParallel(conversation),
+          responderIds: queued.steerResponderIds,
           includeRoutingRationale: routerPresentation.verbose,
           onSmartRoutingUpdate: (update) => {
-            setSmartRoutingStatus({ ...update, conversationId: selected.id })
+            setSmartRoutingStatus({ ...update, conversationId: conversation.id })
           },
-          onAgentStart: (agentId) => {
-            streamingAgentIdRef.current = agentId
-            setStreamingAgentId(agentId)
-            setStreamingText('')
-            setStreamingSourceUrl('')
-            resetStreamingActivity()
+          onResponders: (agentIds) => {
+            turn.scheduled = agentIds
           },
-          onChunk: (chunk) => {
-            if (streamingAgentIdRef.current !== chunk.agentId) {
-              streamingAgentIdRef.current = chunk.agentId
-              setStreamingAgentId(chunk.agentId)
-              setStreamingText('')
-              setStreamingSourceUrl('')
-              resetStreamingActivity()
-            }
-            handleLiveChunk(chunk)
-          },
+          onAgentStart: startLiveReply,
+          onChunk: ({ agentId, ...chunk }) => handleLiveChunk(agentId, chunk),
         })) {
           if (stoppedRef.current) break
-          appendMessage(selected.id, {
+          finishLiveReply(result.agentId)
+          if (!result.aborted) turn.finished.add(result.agentId)
+          if (!keepReply(result.aborted, result.text)) continue
+          appendMessage(conversation.id, {
             role: 'assistant',
             content: result.text,
             senderAgentId: result.agentId,
             senderName: result.agentName,
             senderAvatar: agentById.get(result.agentId)?.image,
             reasoning: result.reasoning,
-            followUps: result.followUps,
+            ...(result.aborted ? { interrupted: true } : { followUps: result.followUps }),
             sourceUrl: result.sourceUrl,
             ...(result.a2aSession ? { a2aSession: result.a2aSession } : {}),
           })
-          streamingAgentIdRef.current = null
-          setStreamingAgentId(null)
-          setStreamingText('')
-          setStreamingSourceUrl('')
         }
       }
     } finally {
-      streamingAgentIdRef.current = null
-      setStreamingAgentId(null)
-      setStreamingText('')
-      setStreamingSourceUrl('')
-      resetStreamingActivity()
+      turnRef.current = null
+      steeringRef.current = false
+      setLiveReplies([])
+      setLiveConversationId(null)
       setSmartRoutingStatus(null)
       setLoading(false)
       abortRef.current = null
     }
+  }
+
+  // Sends the next queued (or steering) message once the current turn ends.
+  // Runs after the turn's replies are committed, so `selected` is up to date.
+  useEffect(() => {
+    if (loading || queuePaused || !selected || turnRef.current) return
+    const next = queue.find((item) => item.conversationId === selected.id)
+    if (!next) return
+    setQueue((previous) => previous.filter((item) => item.id !== next.id))
+    void runTurn(selected, next)
+    // runTurn reads the latest render's values; re-running on its identity would loop.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loading, queuePaused, queue, selected])
+
+  /** True while the running turn belongs to the selected conversation. */
+  const selectedIsLive = !!selected && loading && liveConversationId === selected.id
+
+  const queuedForSelected = selected ? queue.filter((item) => item.conversationId === selected.id) : []
+
+  const removeQueued = (id: string) => {
+    setQueue((previous) => previous.filter((item) => item.id !== id))
+  }
+
+  /** Pulls a queued message back into the composer for editing. */
+  const editQueued = (id: string) => {
+    const item = queue.find((queued) => queued.id === id)
+    if (!item) return
+    removeQueued(id)
+    setInput((current) => (current.trim() ? `${item.text}\n${current}` : item.text))
+    restoreAttachments(item.attachments)
+    requestAnimationFrame(() => composerRef.current?.focus())
+  }
+
+  const steerQueued = (id: string) => {
+    const item = queue.find((queued) => queued.id === id)
+    if (item) steerWith(item)
   }
 
   const handleFollowUp = (prompt: string) => {
@@ -673,7 +750,8 @@ export default function ChatsScreen() {
     }
     if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault()
-      void handleSend()
+      if (loading && (event.metaKey || event.ctrlKey)) handleSteer()
+      else handleSend()
     }
   }
 
@@ -691,7 +769,9 @@ export default function ChatsScreen() {
       )
     }
 
-    deleteConversation(deleteTarget.id)
+    const deletedId = deleteTarget.id
+    setQueue((previous) => previous.filter((item) => item.conversationId !== deletedId))
+    deleteConversation(deletedId)
     setDeleteTarget(null)
   }
 
@@ -780,6 +860,11 @@ export default function ChatsScreen() {
             loading={loading}
             smartRoutingEnabled={selected.smartRoutingEnabled === true}
             onToggleSmartRouting={() => setSmartRouting(selected.id, !selected.smartRoutingEnabled)}
+            parallelReplies={repliesInParallel(selected)}
+            onToggleParallelReplies={() => setResponseMode(
+              selected.id,
+              repliesInParallel(selected) ? 'sequential' : 'parallel',
+            )}
             onNavigate={navigate}
             onEditAgent={(agentId) => navigate(`/settings/agents/${agentId}`)}
             onRequestDeleteSelected={() => {
@@ -807,11 +892,8 @@ export default function ChatsScreen() {
 
           <ChatMessages
             conversation={selected}
-            streamingAgentId={streamingAgentId}
-            streamingText={streamingText}
-            streamingSourceUrl={streamingSourceUrl}
-            streamingReasoning={streamingReasoning}
-            streamingTools={streamingTools}
+            liveReplies={selectedIsLive ? liveReplies : []}
+            parallelReplies={selectedParticipants.length > 1 && repliesInParallel(selected)}
             verboseStreaming={verboseStreaming}
             smartRoutingStatus={smartRoutingStatus}
             routerPresentation={routerPresentation}
@@ -820,10 +902,10 @@ export default function ChatsScreen() {
             profilePicturePath={prefs.profilePicturePath}
             latestUserMessageIndex={latestUserMessageIndex}
             mentionNames={mentionNames}
-            loading={loading}
+            loading={selectedIsLive}
             onFollowUp={handleFollowUp}
             onDeleteMessage={(index) => {
-              if (!selected || loading) return
+              if (!selected || selectedIsLive) return
               deleteMessage(selected.id, index)
             }}
             onEditAgent={(agentId) => navigate(`/settings/agents/${agentId}`)}
@@ -871,8 +953,16 @@ export default function ChatsScreen() {
             onDragLeave={handleComposerDragLeave}
             onDrop={handleComposerDrop}
             onAttachClick={() => fileInputRef.current?.click()}
-            onSend={() => void handleSend()}
+            onSend={handleSend}
+            onSteer={handleSteer}
             onStop={handleStop}
+            queuedMessages={queuedForSelected}
+            queuePaused={queuePaused}
+            canSteer={loading && turnRef.current?.conversationId === selected.id}
+            onResumeQueue={() => setQueuePaused(false)}
+            onRemoveQueued={removeQueued}
+            onEditQueued={editQueued}
+            onSteerQueued={steerQueued}
           />
         </section>
       ) : (

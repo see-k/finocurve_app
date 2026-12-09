@@ -120,3 +120,85 @@ export function getModelProviderLabel(provider: 'ollama' | 'bedrock' | 'azure' |
   if (/amazon|nova|titan/i.test(model)) return 'Amazon Bedrock'
   return 'AWS Bedrock'
 }
+
+export type LiveToolStatus = 'running' | 'success' | 'error'
+
+/** An advisor reply that is still streaming. Group turns can have several at once. */
+export interface LiveReply {
+  agentId: string
+  text: string
+  sourceUrl: string
+  reasoning: string
+  tools: { name: string; status: LiveToolStatus }[]
+}
+
+export interface LiveChunk {
+  type: 'reasoning' | 'answer' | 'tool_start' | 'tool_end' | 'source' | 'follow_ups'
+  content?: string
+  toolName?: string
+  status?: 'success' | 'error'
+  url?: string
+}
+
+export function emptyLiveReply(agentId: string): LiveReply {
+  return { agentId, text: '', sourceUrl: '', reasoning: '', tools: [] }
+}
+
+/** Folds one streaming delta into a live reply. Returns the same object when nothing changes. */
+export function applyLiveChunk(reply: LiveReply, chunk: LiveChunk): LiveReply {
+  if (chunk.type === 'source' && chunk.url) return { ...reply, sourceUrl: chunk.url }
+  if (chunk.type === 'answer' && chunk.content) return { ...reply, text: reply.text + chunk.content }
+  if (chunk.type === 'reasoning' && chunk.content) return { ...reply, reasoning: reply.reasoning + chunk.content }
+  if (chunk.type === 'tool_start' && chunk.toolName) {
+    return { ...reply, tools: [...reply.tools, { name: chunk.toolName, status: 'running' }] }
+  }
+  if (chunk.type === 'tool_end' && chunk.toolName) {
+    let index = -1
+    for (let toolIndex = reply.tools.length - 1; toolIndex >= 0; toolIndex -= 1) {
+      if (reply.tools[toolIndex].name === chunk.toolName && reply.tools[toolIndex].status === 'running') {
+        index = toolIndex
+        break
+      }
+    }
+    if (index < 0) return reply
+    return {
+      ...reply,
+      tools: reply.tools.map((tool, toolIndex) => toolIndex === index
+        ? { ...tool, status: chunk.status ?? 'success' }
+        : tool),
+    }
+  }
+  return reply
+}
+
+/** Updates (or starts) the live reply for one agent, keeping the others in place. */
+export function updateLiveReplies(replies: LiveReply[], agentId: string, chunk: LiveChunk): LiveReply[] {
+  const index = replies.findIndex((reply) => reply.agentId === agentId)
+  if (index < 0) return [...replies, applyLiveChunk(emptyLiveReply(agentId), chunk)]
+  const next = applyLiveChunk(replies[index], chunk)
+  if (next === replies[index]) return replies
+  return replies.map((reply, replyIndex) => replyIndex === index ? next : reply)
+}
+
+/** A message typed while advisors were still replying. */
+export interface QueuedMessage {
+  id: string
+  conversationId: string
+  text: string
+  attachments: ChatAttachment[]
+  /** Set when steering: the advisors interrupted mid-reply, who answer this message next. */
+  steerResponderIds?: string[]
+}
+
+/** Advisors still owed a reply this turn: scheduled, and not yet finished. */
+export function pendingResponderIds(scheduled: readonly string[], finished: ReadonlySet<string>): string[] {
+  return [...new Set(scheduled)].filter((agentId) => !finished.has(agentId))
+}
+
+/**
+ * Puts a steering message at the front of a conversation's queue, ahead of
+ * anything queued earlier, so it is the next message sent.
+ */
+export function enqueueSteer(queue: QueuedMessage[], message: QueuedMessage): QueuedMessage[] {
+  return [message, ...queue.filter((item) => item.id !== message.id)]
+}

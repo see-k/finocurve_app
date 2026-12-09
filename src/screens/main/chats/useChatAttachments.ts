@@ -6,6 +6,7 @@ import {
   isSupportedAttachment,
   type PendingAttachment,
 } from './chatUtils'
+import type { ChatAttachment } from '../../../ai/types'
 
 /**
  * Owns chat composer attachments: the pending-file list, drag-and-drop state, read
@@ -105,6 +106,29 @@ export function useChatAttachments(loading: boolean) {
     }
   }, [loading])
 
+  /** Puts already-read attachments (e.g. from a queued message being edited) back in the composer. */
+  const restoreAttachments = useCallback((attachments: readonly ChatAttachment[]) => {
+    if (attachments.length === 0) return
+    const availableSlots = MAX_CHAT_ATTACHMENTS - pendingAttachmentsRef.current.length
+    const restored: PendingAttachment[] = attachments.slice(0, Math.max(0, availableSlots)).map((attachment) => {
+      const bytes = Uint8Array.from(atob(attachment.dataBase64), (char) => char.charCodeAt(0))
+      return {
+        ...attachment,
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+        size: bytes.byteLength,
+        objectUrl: attachment.mimeType.startsWith('image/')
+          ? URL.createObjectURL(new Blob([bytes], { type: attachment.mimeType }))
+          : undefined,
+      }
+    })
+    const next = [...pendingAttachmentsRef.current, ...restored]
+    pendingAttachmentsRef.current = next
+    setPendingAttachments(next)
+    setAttachmentError(restored.length < attachments.length
+      ? `You can attach up to ${MAX_CHAT_ATTACHMENTS} files to one message.`
+      : null)
+  }, [])
+
   const hasDraggedFiles = (event: DragEvent<HTMLElement>) =>
     Array.from(event.dataTransfer.types).includes('Files')
 
@@ -147,6 +171,7 @@ export function useChatAttachments(loading: boolean) {
     clearAttachments,
     addAttachmentFiles,
     removePendingAttachment,
+    restoreAttachments,
     handleComposerDragEnter,
     handleComposerDragOver,
     handleComposerDragLeave,

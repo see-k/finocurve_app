@@ -170,6 +170,8 @@ export interface ChatContext {
      * user @mention or by a peer @handoff that scheduled them mid-turn.
      */
     directlyAddressed: boolean
+    /** Peers are answering the same message at the same time and their replies are not visible yet. */
+    parallel?: boolean
   }
   /**
    * A2A and ACP experts only: continue this remote session (an A2A context id,

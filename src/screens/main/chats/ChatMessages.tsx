@@ -5,17 +5,16 @@ import ChatMessageContent from '../../../components/ai/ChatMessageContent'
 import { SlackThreadLink } from '../../../components/ai/ProviderBrandIcon'
 import type { Agent } from '../../../types/Agent'
 import type { Conversation } from '../../../types/Conversation'
-import type { RouterPresentation, SmartRoutingStatus } from './chatUtils'
+import type { LiveReply, RouterPresentation, SmartRoutingStatus } from './chatUtils'
 
 const STARTERS = ['Review my portfolio', 'Where is my biggest risk?', 'Summarize my financial position']
 
 interface ChatMessagesProps {
   conversation: Conversation
-  streamingAgentId: string | null
-  streamingText: string
-  streamingSourceUrl: string
-  streamingReasoning: string
-  streamingTools: { name: string; status: 'running' | 'success' | 'error' }[]
+  /** Replies still streaming; several in a parallel group turn. */
+  liveReplies: LiveReply[]
+  /** The group's responders answer at once, so routing has no response order. */
+  parallelReplies: boolean
   verboseStreaming: boolean
   smartRoutingStatus: SmartRoutingStatus | null
   routerPresentation: RouterPresentation
@@ -34,11 +33,8 @@ interface ChatMessagesProps {
 
 export default function ChatMessages({
   conversation,
-  streamingAgentId,
-  streamingText,
-  streamingSourceUrl,
-  streamingReasoning,
-  streamingTools,
+  liveReplies,
+  parallelReplies,
   verboseStreaming,
   smartRoutingStatus,
   routerPresentation,
@@ -57,7 +53,7 @@ export default function ChatMessages({
   return (
     <div className="chats-screen__messages" role="log" aria-live="polite" aria-busy={loading}>
       <div className="chats-screen__messages-inner">
-        {conversation.messages.length === 0 && !streamingAgentId && !smartRoutingStatus ? (
+        {conversation.messages.length === 0 && liveReplies.length === 0 && !smartRoutingStatus ? (
           <div className="chats-screen__welcome">
             <span className="chats-screen__welcome-icon"><Sparkles size={22} /></span>
             <span className="chats-screen__eyebrow">Private advisory</span>
@@ -107,6 +103,9 @@ export default function ChatMessages({
                       <span>{message.role === 'user' ? userName : message.senderName}</span>
                     )}
                     {message.role === 'assistant' && <span className="chats-screen__advisor-tag">Advisor</span>}
+                    {message.role === 'assistant' && message.interrupted && (
+                      <span className="chats-screen__interrupted-tag" title="Cut short when you steered the conversation">Interrupted</span>
+                    )}
                     {message.role === 'assistant' && <SlackThreadLink url={message.sourceUrl} />}
                     {message.role === 'assistant' && renderAgentProvider(message.senderAgentId)}
                     {message.role === 'user' && <span className="chats-screen__user-tag">You</span>}
@@ -155,7 +154,9 @@ export default function ChatMessages({
                     <span className="chats-screen__routing-status-copy">
                       <span className="chats-screen__routing-status-heading">
                         <strong>
-                          {smartRoutingStatus.phase === 'selecting' ? 'Smart routing' : 'Response priority'}
+                          {smartRoutingStatus.phase === 'selecting'
+                            ? 'Smart routing'
+                            : parallelReplies ? 'Responding together' : 'Response priority'}
                         </strong>
                         {routerPresentation.showProvider && routerPresentation.providerLabel && (
                           <span
@@ -173,7 +174,7 @@ export default function ChatMessages({
                           : smartRoutingStatus.agentIds
                               .map((agentId) => agentById.get(agentId)?.name)
                               .filter(Boolean)
-                              .join(' → ')}
+                              .join(parallelReplies ? ' · ' : ' → ')}
                       </small>
                       {routerPresentation.verbose &&
                         smartRoutingStatus.phase === 'selected' &&
@@ -192,64 +193,70 @@ export default function ChatMessages({
           ))
         )}
 
-        {streamingAgentId && (
-          <article className="chats-screen__message chats-screen__message--assistant chats-screen__message--streaming">
-            <button
-              type="button"
-              className="chats-screen__expert-link chats-screen__expert-link--avatar"
-              onClick={() => onEditAgent(streamingAgentId)}
-              aria-label={`Edit ${agentById.get(streamingAgentId)?.name || 'expert'}`}
-              title={`Edit ${agentById.get(streamingAgentId)?.name || 'expert'}`}
+        {liveReplies.map((live) => {
+          const agent = agentById.get(live.agentId)
+          return (
+            <article
+              key={`live-${live.agentId}`}
+              className="chats-screen__message chats-screen__message--assistant chats-screen__message--streaming"
             >
-              <UserAvatar
-                src={agentById.get(streamingAgentId)?.image}
-                initials={getInitials(agentById.get(streamingAgentId)?.name)}
-                size={32}
-                className="chats-screen__message-avatar"
-              />
-            </button>
-            <div className="chats-screen__message-column">
-              <div className="chats-screen__message-meta">
-                <button
-                  type="button"
-                  className="chats-screen__expert-link chats-screen__expert-link--name"
-                  onClick={() => onEditAgent(streamingAgentId)}
-                  title={`Edit ${agentById.get(streamingAgentId)?.name || 'expert'}`}
-                >
-                  {agentById.get(streamingAgentId)?.name}
-                </button>
-                <span className="chats-screen__thinking-label">Thinking</span>
-                <SlackThreadLink url={streamingSourceUrl} />
-                {renderAgentProvider(streamingAgentId)}
+              <button
+                type="button"
+                className="chats-screen__expert-link chats-screen__expert-link--avatar"
+                onClick={() => onEditAgent(live.agentId)}
+                aria-label={`Edit ${agent?.name || 'expert'}`}
+                title={`Edit ${agent?.name || 'expert'}`}
+              >
+                <UserAvatar
+                  src={agent?.image}
+                  initials={getInitials(agent?.name)}
+                  size={32}
+                  className="chats-screen__message-avatar"
+                />
+              </button>
+              <div className="chats-screen__message-column">
+                <div className="chats-screen__message-meta">
+                  <button
+                    type="button"
+                    className="chats-screen__expert-link chats-screen__expert-link--name"
+                    onClick={() => onEditAgent(live.agentId)}
+                    title={`Edit ${agent?.name || 'expert'}`}
+                  >
+                    {agent?.name}
+                  </button>
+                  <span className="chats-screen__thinking-label">Thinking</span>
+                  <SlackThreadLink url={live.sourceUrl} />
+                  {renderAgentProvider(live.agentId)}
+                </div>
+                <div className="chats-screen__message-bubble">
+                  {verboseStreaming && (live.reasoning || live.tools.length > 0) && (
+                    <div className="chats-screen__live-activity" aria-label="Live model activity">
+                      {live.reasoning && (
+                        <div className="chats-screen__live-reasoning">
+                          <strong>Reasoning</strong>
+                          <span>{live.reasoning}</span>
+                        </div>
+                      )}
+                      {live.tools.map((tool, index) => (
+                        <div key={`${tool.name}-${index}`} className={`chats-screen__tool-call chats-screen__tool-call--${tool.status}`}>
+                          <i aria-hidden="true" />
+                          <span>{tool.status === 'running' ? 'Using' : tool.status === 'success' ? 'Used' : 'Failed'} {tool.name.replace(/_/g, ' ')}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {live.text ? (
+                    <ChatMessageContent role="assistant" content={live.text} />
+                  ) : (
+                    <span className="chats-screen__typing" aria-label={`${agent?.name || 'Advisor'} is thinking`}>
+                      <i /><i /><i />
+                    </span>
+                  )}
+                </div>
               </div>
-              <div className="chats-screen__message-bubble">
-                {verboseStreaming && (streamingReasoning || streamingTools.length > 0) && (
-                  <div className="chats-screen__live-activity" aria-label="Live model activity">
-                    {streamingReasoning && (
-                      <div className="chats-screen__live-reasoning">
-                        <strong>Reasoning</strong>
-                        <span>{streamingReasoning}</span>
-                      </div>
-                    )}
-                    {streamingTools.map((tool, index) => (
-                      <div key={`${tool.name}-${index}`} className={`chats-screen__tool-call chats-screen__tool-call--${tool.status}`}>
-                        <i aria-hidden="true" />
-                        <span>{tool.status === 'running' ? 'Using' : tool.status === 'success' ? 'Used' : 'Failed'} {tool.name.replace(/_/g, ' ')}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-                {streamingText ? (
-                  <ChatMessageContent role="assistant" content={streamingText} />
-                ) : (
-                  <span className="chats-screen__typing" aria-label="Advisor is thinking">
-                    <i /><i /><i />
-                  </span>
-                )}
-              </div>
-            </div>
-          </article>
-        )}
+            </article>
+          )
+        })}
         <div ref={messagesEndRef} />
       </div>
     </div>
